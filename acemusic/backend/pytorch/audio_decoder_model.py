@@ -199,24 +199,24 @@ class DecoderBlock(nn.Module):
             self.projection = weight_norm(nn.Conv2d(in_channels, out_channels, kernel_size=1))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # A 1x1 convolution works on single pixels, so projecting at the input resolution
-        # and repeating the result is the same as repeating the input and then projecting,
-        # but it runs on a quarter (or a sixteenth) of the pixels and holds a smaller tensor
-        # while the convolutions below run.
+        # Project before the heavy convs, then defer spatial upsampling until after
+        # transposed_conv so peak full-resolution activation memory is minimized.
         shortcut = self.projection(x) if self.has_shortcut else x
+
+        # conv1 pads with zeros itself; F.pad would copy the whole activation first.
+        y = self.conv1(self.act(x))
+        y = self.transposed_conv(self.act(y))
         if self.stride != (1, 1):
             shortcut = F.interpolate(shortcut, scale_factor=self.stride, mode="nearest")
 
-        # conv1 pads with zeros itself; F.pad would copy the whole activation first.
-        x = self.conv1(self.act(x))
-        x = self.transposed_conv(self.act(x))
-
         # Guard against off-by-one size drift from the transposed conv.
-        if x.shape[2] != shortcut.shape[2] or x.shape[3] != shortcut.shape[3]:
-            start_t = (x.shape[2] - shortcut.shape[2]) // 2
-            start_f = (x.shape[3] - shortcut.shape[3]) // 2
-            x = x[:, :, start_t : start_t + shortcut.shape[2], start_f : start_f + shortcut.shape[3]]
-        return x + shortcut
+        if y.shape[2] != shortcut.shape[2] or y.shape[3] != shortcut.shape[3]:
+            start_t = (y.shape[2] - shortcut.shape[2]) // 2
+            start_f = (y.shape[3] - shortcut.shape[3]) // 2
+            y = y[:, :, start_t : start_t + shortcut.shape[2], start_f : start_f + shortcut.shape[3]]
+            if shortcut.is_contiguous(memory_format=torch.channels_last) and not shortcut.is_contiguous():
+                y = y.contiguous(memory_format=torch.channels_last)
+        return y.add_(shortcut)
 
 
 class Bottleneck1D(nn.Module):
@@ -245,12 +245,21 @@ class Bottleneck1D(nn.Module):
 class SpecDecoder(nn.Module):
     """Predict the left and right complex spectra from the shared audio latent."""
 
-    def __init__(self, C0: int = 32, D: int = 128, n_fft: int = 4096, act_fn: str = "snake"):
+    def __init__(
+        self,
+        C0: int = 32,
+        D: int = 128,
+        n_fft: int = 4096,
+        act_fn: str = "snake",
+        *,
+        channels_last: bool = False,
+    ):
         super().__init__()
         self.C0 = C0
         self.D = D
         self.raw_num_freq_bins = n_fft // 2
         self.act_fn = act_fn
+        self.channels_last = False
 
         self.bottleneck_block = Bottleneck1D(D, 64 * C0)
         self.pre_split_block = DecoderBlock(
@@ -277,6 +286,17 @@ class SpecDecoder(nn.Module):
         )
 
         self.output_conv = weight_norm(nn.Conv2d(C0, 2, kernel_size=(7, 7), padding=3))
+        if channels_last:
+            self.set_channels_last(True)
+
+    def set_channels_last(self, enabled: bool = True) -> "SpecDecoder":
+        """Switch 2D spectral decoder stages between NCHW and channels-last (NHWC)."""
+        fmt = torch.channels_last if enabled else torch.contiguous_format
+        self.pre_split_block.to(memory_format=fmt)
+        self.decoder_stream.to(memory_format=fmt)
+        self.output_conv.to(memory_format=fmt)
+        self.channels_last = bool(enabled)
+        return self
 
     def forward(self, embedding: torch.Tensor):
         z = self.bottleneck_block(embedding)  # (B, 64*C0, T)
@@ -284,9 +304,16 @@ class SpecDecoder(nn.Module):
         # Split the bottleneck's channels into 8 frequency bins; reshaping the contiguous
         # output straight into that layout avoids the copy the permute-then-reshape pair made.
         z = z.reshape(B, 8 * self.C0, 8, T_out).permute(0, 1, 3, 2)  # (B, 8*C0, T, 8)
+        if self.channels_last:
+            z = z.contiguous(memory_format=torch.channels_last)
         z = self.pre_split_block(z)  # (B, 16*C0, T, 8)
 
         z_left, z_right = torch.chunk(z, 2, dim=1)  # each a view of (B, 8*C0, T, 8)
+        if self.channels_last:
+            # Slicing along C (stride 1 in NHWC) creates strided views that would miss
+            # both channels-last 2D conv fast paths and Triton SnakeBeta's contiguous NHWC check.
+            z_left = z_left.contiguous(memory_format=torch.channels_last)
+            z_right = z_right.contiguous(memory_format=torch.channels_last)
         # The two channels are independent, so one branch runs at a time: running them
         # together would hold both at full resolution, which is the peak of the whole model.
         return self._branch(z_left), self._branch(z_right)

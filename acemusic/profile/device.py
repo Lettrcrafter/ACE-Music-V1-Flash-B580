@@ -20,7 +20,7 @@ log = get_logger("profile")
 
 #: ``gpu.runtime`` values whose torch device can render the audio natively. MUSA is Moore
 #: Threads' spelling; ``torchada`` redirects it onto ``torch.cuda``, so the same workers run.
-GPU_RUNTIMES = ("cuda", "rocm", "musa")
+GPU_RUNTIMES = ("cuda", "rocm", "musa", "xpu")
 
 #: Runtimes whose vLLM build has FP8 kernels, so a released ``lm-fp8`` checkpoint runs there.
 #: The profile offers FP8 for an 8-bit row when no INT8 export is installed; the CLI keeps
@@ -131,6 +131,15 @@ if 'torch' in packages and sys.argv[1] == 'gpu':
                 dict(name=torch.cuda.get_device_name(i), total_mib=torch.cuda.get_device_properties(i).total_memory // 2**20,
                      selector=visible[i].strip() if i < len(visible) else str(i))
                 for i in range(torch.cuda.device_count())
+            ]
+        elif hasattr(torch, 'xpu') and torch.xpu.is_available():
+            p = torch.xpu.get_device_properties(0)
+            gpu = dict(name=p.name, total_mib=p.total_memory // 2**20,
+                       runtime='xpu', runtime_version=torch.__version__, uuid=str(getattr(p, 'uuid', '') or ''))
+            gpu['adapters'] = [
+                dict(name=torch.xpu.get_device_name(i), total_mib=torch.xpu.get_device_properties(i).total_memory // 2**20,
+                     selector=str(i))
+                for i in range(torch.xpu.device_count())
             ]
     except Exception:
         pass

@@ -11,6 +11,7 @@ tensors. The requests, the files they read and write and the replies are the sam
 - ``{"latent": path, "out": path, ...}`` runs the audio decoder and saves stereo PCM.
 """
 
+import inspect
 import json
 import sys
 from time import perf_counter
@@ -37,6 +38,19 @@ def audio_handler(dit, decoder, *, backend, to_array, to_numpy, measure=None):
     def denoise(request):
         sampler = request.get("sampler", "ab3")
         scale = request.get("cfg_scale")
+        extra_keys = (
+            "vocal_seed",
+            "vocal_spread",
+            "vocal_prompt_blend",
+            "cfg_interval_start",
+            "cfg_interval_end",
+            "cfg_drop_lyrics",
+            "negative_caption",
+            "negative_vocal_weight",
+        )
+        sig_params = inspect.signature(dit.generate).parameters
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+        extra_kwargs = {k: request[k] for k in extra_keys if (has_varkw or k in sig_params) and request.get(k) is not None}
         latent, metrics = dit.generate(
             request["music_tokens"],
             request["condition"],
@@ -47,6 +61,7 @@ def audio_handler(dit, decoder, *, backend, to_array, to_numpy, measure=None):
             scale=1.0 if scale is None else scale,
             sampler=sampler,
             full_context=bool(request.get("full_context")),
+            **extra_kwargs,
         )
         np.save(request["out"], to_numpy(latent), allow_pickle=False)
         # The coordinator reports each window; this detail stays in the audio log.

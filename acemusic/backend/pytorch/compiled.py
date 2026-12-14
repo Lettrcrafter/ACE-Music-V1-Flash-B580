@@ -1,18 +1,16 @@
-"""Optional torch.compile for the DiT and the audio decoder on CUDA.
+"""Optional torch.compile for the DiT and the audio decoder on CUDA and Intel XPU.
 
-``ACEMUSIC_COMPILE=1`` runs both networks through TorchInductor, which fuses the
-element-wise work between the matrix products and convolutions into Triton kernels.
-On an RTX 3080 a 768-frame DiT window takes 1.2 s instead of 1.5 s and its decoding
-1.1 s instead of 1.6 s (float16 decoder). The audio decoder compiles by default; the DiT
-waits for ``ACEMUSIC_COMPILE=1`` because a new sequence length costs a fresh compile.
-``ACEMUSIC_COMPILE=0`` turns both off.
+``ACEMUSIC_COMPILE=1`` runs networks through TorchInductor, which fuses the element-wise
+work between matrix products and convolutions into Triton kernels. On CUDA the audio
+decoder compiles by default while the DiT waits for ``ACEMUSIC_COMPILE=1``. On Intel XPU
+and MUSA, TorchInductor stays opt-in via ``ACEMUSIC_COMPILE=1`` and automatically prepares
+the Triton-XPU toolchain environment. ``ACEMUSIC_COMPILE=0`` turns both off.
 
-The first use of a network compiles it: about a minute each, during the service warmup.
-Later starts read TorchInductor's cache (``TORCHINDUCTOR_CACHE_DIR``) and take seconds.
-The output is not sample-identical to the uncompiled network.
+The first use of a network compiles it; later starts read TorchInductor's cache
+(``TORCHINDUCTOR_CACHE_DIR``). The output is not sample-identical to the uncompiled network.
 
-A network that cannot be compiled (no Triton, an operator the compiler rejects) runs
-uncompiled from then on, with one message on stderr.
+A network that cannot be compiled (no Triton, an operator or XPU lowering the compiler
+rejects) falls back to running uncompiled from then on, with one message on stderr.
 """
 
 import os
@@ -20,7 +18,15 @@ import sys
 
 import torch
 
-from ...host.accelerator import is_gpu_type
+from ...host.accelerator import ensure_xpu_triton_env, gpu_empty_cache, is_gpu_type
+
+
+def _module_uses_xpu(module) -> bool:
+    """Return True if any parameter or buffer of ``module`` lives on an Intel XPU device."""
+    for tensor in (*module.parameters(), *module.buffers()):
+        if tensor.device.type == "xpu":
+            return True
+    return False
 
 
 def enabled(device, *, default=False):
@@ -30,9 +36,10 @@ def enabled(device, *, default=False):
         return False
     setting = os.environ.get("ACEMUSIC_COMPILE")
     if setting is None:
-        # TorchInductor's MUSA backend is newer than its CUDA one, so a Moore Threads
-        # card keeps the uncompiled network unless ACEMUSIC_COMPILE=1 asks for it.
+        # TorchInductor's MUSA/XPU backends default off unless ACEMUSIC_COMPILE=1 asks for them.
         return default and kind == "cuda"
+    if setting == "1" and kind == "xpu":
+        ensure_xpu_triton_env()
     return setting == "1"
 
 
@@ -44,11 +51,37 @@ class Compiled:
     form reads the parameters at every call.
     """
 
-    def __init__(self, module, name, *, dynamic):
+    def __init__(self, module, name, *, dynamic, backend=None, mode=None):
         self.module = module
         self.name = name
+        self.fallback_reason: str | None = None
+        if isinstance(module, torch.nn.Module) and _module_uses_xpu(module):
+            ensure_xpu_triton_env()
         # dynamic=True compiles once for every sequence length; False for one fixed shape.
-        self.fast = torch.compile(module, dynamic=dynamic)
+        kwargs = {"dynamic": dynamic}
+        if backend is not None:
+            kwargs["backend"] = backend
+        if mode is not None:
+            kwargs["mode"] = mode
+        try:
+            self.fast = torch.compile(module, **kwargs)
+        except Exception as error:
+            self._disable(error)
+
+    @property
+    def is_compiled(self) -> bool:
+        """Whether the compiled callable is still active (has not fallen back to eager)."""
+        return self.fast is not None
+
+    def _disable(self, error: Exception) -> None:
+        self.fast = None
+        reason = str(error).strip().splitlines()[0][:300] if str(error).strip() else type(error).__name__
+        self.fallback_reason = f"{type(error).__name__}: {reason}"
+        print(
+            f"ACEMUSIC_COMPILE: the {self.name} runs uncompiled ({self.fallback_reason})",
+            file=sys.stderr,
+            flush=True,
+        )
 
     def __call__(self, *args, **kwargs):
         if self.fast is None:
@@ -58,11 +91,10 @@ class Compiled:
         except torch.OutOfMemoryError:
             raise
         except Exception as error:
-            self.fast = None
-            reason = str(error).strip().splitlines()[0][:300] if str(error).strip() else type(error).__name__
-            print(
-                f"ACEMUSIC_COMPILE: the {self.name} runs uncompiled ({type(error).__name__}: {reason})",
-                file=sys.stderr,
-                flush=True,
-            )
+            self._disable(error)
+            if isinstance(self.module, torch.nn.Module) and _module_uses_xpu(self.module):
+                try:
+                    gpu_empty_cache("xpu")
+                except Exception:
+                    pass
             return self.module(*args, **kwargs)

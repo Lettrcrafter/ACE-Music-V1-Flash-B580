@@ -156,9 +156,26 @@ class Pipeline:
         with self.audio:
             return self.workers[name].call({**request, **({"_warmup": True} if self.warmup else {})})
 
-    def prepare_dit_condition(self, condition):
+    def _condition_for_prepare(self, condition, negative_caption=None):
+        """Attach ``negative_caption`` for PyTorch DiT single-visit pre-warming without mutating ``condition``."""
+        neg_cap = str(negative_caption).strip() if negative_caption is not None else ""
+        if not neg_cap or not isinstance(condition, dict):
+            return condition
+        dit = (getattr(self, "workers", None) or {}).get("dit")
+        ready = getattr(dit, "ready", None)
+        backend = ready.get("backend") if isinstance(ready, dict) else None
+        if backend in ("cpp", "mlx"):
+            return condition
+        commands = getattr(self, "commands", None) or {}
+        audio_cmd = " ".join(str(part) for part in (commands.get("dit") or commands.get("audio") or ()))
+        if "acemusic.backend.cpp" in audio_cmd or "acemusic.backend.mlx" in audio_cmd:
+            return condition
+        return {**condition, "negative_caption": neg_cap}
+
+    def prepare_dit_condition(self, condition, *, negative_caption=None):
         dit = self.workers["dit"]
-        dit.send({"prepare_condition": condition, **({"_warmup": True} if self.warmup else {})})
+        payload = self._condition_for_prepare(condition, negative_caption)
+        dit.send({"prepare_condition": payload, **({"_warmup": True} if self.warmup else {})})
         return dit
 
     def render_ready(self, session: Session, closed: bool, *, collect_condition=None):
@@ -205,7 +222,9 @@ class Pipeline:
         pcm = str(work / "decoded.npy")
         np.save(ref, session.timeline.reference(window), allow_pickle=False)
         # Every window of a song uses the song's seed, as the reference implementation does.
-        seed = session.options["seed"]
+        seed = session.options.get("dit_seed")
+        if seed is None:
+            seed = session.options["seed"]
         log.debug("DiT window {}-{} ({} frames) starts", window.start, window.end, window.end - window.start)
         dit = self.call_audio(
             "dit",
@@ -219,6 +238,14 @@ class Pipeline:
                 sampler=session.options["sampler"],
                 steps=session.options.get("steps"),
                 cfg_scale=session.options.get("cfg_scale"),
+                vocal_seed=session.options.get("vocal_seed"),
+                vocal_spread=session.options.get("vocal_spread"),
+                vocal_prompt_blend=session.options.get("vocal_prompt_blend"),
+                cfg_interval_start=session.options.get("cfg_interval_start"),
+                cfg_interval_end=session.options.get("cfg_interval_end"),
+                cfg_drop_lyrics=session.options.get("cfg_drop_lyrics"),
+                negative_caption=session.options.get("negative_caption"),
+                negative_vocal_weight=session.options.get("negative_vocal_weight"),
             ),
         )
         session.emit("dit", start=window.start, end=window.end, locked=window.locked, redo=window.redo, **dit)
@@ -288,7 +315,10 @@ class Pipeline:
         """Non-streaming: one DiT pass over every frame of the song, then one decode."""
         if collect_condition is not None:
             collect_condition()
-        state, work, seed = session.state, session.directory, session.options["seed"]
+        state, work = session.state, session.directory
+        seed = session.options.get("dit_seed")
+        if seed is None:
+            seed = session.options["seed"]
         ref, latent, pcm = (str(work / name) for name in ("overlap.npy", "window.npy", "decoded.npy"))
         np.save(ref, np.empty((0, 128), np.float32), allow_pickle=False)
         frames = len(state["music_tokens"])
@@ -305,6 +335,14 @@ class Pipeline:
                 sampler=session.options["sampler"],
                 steps=session.options.get("steps"),
                 cfg_scale=session.options.get("cfg_scale"),
+                vocal_seed=session.options.get("vocal_seed"),
+                vocal_spread=session.options.get("vocal_spread"),
+                vocal_prompt_blend=session.options.get("vocal_prompt_blend"),
+                cfg_interval_start=session.options.get("cfg_interval_start"),
+                cfg_interval_end=session.options.get("cfg_interval_end"),
+                cfg_drop_lyrics=session.options.get("cfg_drop_lyrics"),
+                negative_caption=session.options.get("negative_caption"),
+                negative_vocal_weight=session.options.get("negative_vocal_weight"),
                 full_context=True,
             ),
         )
@@ -399,17 +437,19 @@ class Pipeline:
                 and preparing is None
                 and not self.staged
             ):
+                neg_cap = session.options.get("negative_caption")
                 session.emit("dit_condition_start")
                 if grouped:
                     # Other songs share the audio worker: prepare and collect in one call.
                     started = perf_counter()
-                    result = self.call_audio("dit", {"prepare_condition": condition})
+                    payload = self._condition_for_prepare(condition, neg_cap)
+                    result = self.call_audio("dit", {"prepare_condition": payload})
                     ready_elapsed = result.pop("finished_at") - session.started
                     waited = perf_counter() - started
                     log.info("DiT condition encoded in {:.2f} s (waited {:.2f} s)", result.get("seconds", 0.0), waited)
                     session.emit("dit_condition", ready_elapsed=ready_elapsed, wait_seconds=waited, **result)
                     return
-                preparing = self.prepare_dit_condition(condition)
+                preparing = self.prepare_dit_condition(condition, negative_caption=neg_cap)
 
         def collect_condition():
             nonlocal preparing

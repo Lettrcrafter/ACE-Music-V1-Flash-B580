@@ -2,6 +2,8 @@
 
 from importlib.util import find_spec
 import inspect
+import os
+import threading
 
 import torch
 from torch.nn import functional as F
@@ -34,18 +36,64 @@ def kernel_name(function):
     return f"{module}.{name}"
 
 
+_THREAD_STATE = threading.local()
+
+
+def _install_xpu_kernels(device):
+    """Install Triton-XPU causal_conv1d_fn and chunk_gated_delta_rule dispatch on Transformers."""
+    if device.type != "xpu" or os.environ.get("ACEMUSIC_XPU_KERNELS", "1") == "0":
+        return None
+    from .xpu_kernels import triton_causal_conv1d_fn, triton_chunk_gated_delta_rule
+
+    if not getattr(qwen.causal_conv1d_fn, "_acemusic_xpu", False):
+        orig_conv = qwen.causal_conv1d_fn
+
+        def xpu_conv(hidden_states, weight, bias=None, activation=None, dilation=1, **kwargs):
+            if hasattr(hidden_states, "device") and hidden_states.device.type == "xpu":
+                return triton_causal_conv1d_fn(hidden_states, weight, bias=bias, activation=activation, dilation=dilation)
+            return orig_conv(hidden_states, weight, bias=bias, activation=activation, dilation=dilation, **kwargs)
+
+        xpu_conv._acemusic_xpu = True
+        xpu_conv.__name__ = "triton_causal_conv1d_fn"
+        qwen.causal_conv1d_fn = xpu_conv
+
+    if not getattr(qwen.torch_chunk_gated_delta_rule, "_acemusic_xpu", False):
+        orig_gdn = qwen.torch_chunk_gated_delta_rule
+
+        def xpu_gdn(*args, **kwargs):
+            tensors = [value for value in (*args, *kwargs.values()) if hasattr(value, "device")]
+            if tensors and tensors[0].device.type == "xpu":
+                slot = getattr(_THREAD_STATE, "gdn_q_capture", None)
+                if slot is not None:
+                    q_arg = args[0] if args else kwargs.get("query")
+                    if q_arg is not None:
+                        slot[0] = q_arg
+                return triton_chunk_gated_delta_rule(*args, **kwargs)
+            return orig_gdn(*args, **kwargs)
+
+        xpu_gdn._acemusic_xpu = True
+        xpu_gdn.__name__ = "triton_chunk_gated_delta_rule"
+        qwen.torch_chunk_gated_delta_rule = xpu_gdn
+
+    return qwen.causal_conv1d_fn, qwen.torch_chunk_gated_delta_rule
+
+
 def load_kernels(device):
-    """Use the upstream GDN kernels for the requested execution device.
+    """Use the upstream GDN kernels (or custom Triton-XPU kernels) for the execution device.
 
     MUSA counts as a GPU here: causal-conv1d builds for it and flash-linear-attention's
     Triton kernels compile for it, and ``host/accelerator`` adds ``musa`` to the device
-    list Transformers checks before dispatching to them. A device without a fused kernel
+    list Transformers checks before dispatching to them. Intel Arc XPU uses custom
+    Triton-XPU kernels in ``xpu_kernels.py``. A device without a fused kernel
     (the CPU, Metal) keeps the reference recurrence.
 
     On MUSA the GDN is additionally capped to a chunk size fla computes correctly
     (:func:`cap_gdn_chunk_size`).
     """
     if is_gpu_type(device.type):
+        xpu_pair = _install_xpu_kernels(device)
+        if xpu_pair is not None:
+            return xpu_pair
         cap_gdn_chunk_size(device)
         return qwen.causal_conv1d_fn, getattr(qwen, "chunk_gated_delta_rule", None) or qwen.torch_chunk_gated_delta_rule
     return None, qwen.torch_chunk_gated_delta_rule
@@ -137,9 +185,16 @@ def _load_refiner_buffers(layers, state, bidirectional):
 
 def _gdn_with_query(mixer, hidden):
     """Return native full-sequence GDN output and recover its post-convolution query."""
-    output = mixer(hidden)
-    # The upstream GDN exposes only its output. Recover the query channels alone,
-    # leaving the recurrence, gates, output projection and kernel dispatch to Transformers.
+    capture = [None]
+    prev = getattr(_THREAD_STATE, "gdn_q_capture", None)
+    _THREAD_STATE.gdn_q_capture = capture
+    try:
+        output = mixer(hidden)
+    finally:
+        _THREAD_STATE.gdn_q_capture = prev
+    if capture[0] is not None:
+        return output, capture[0]
+    # Fallback when running on CPU or with ACEMUSIC_XPU_KERNELS=0.
     width = mixer.key_dim
     projected = F.linear(hidden, mixer.in_proj_qkv.weight[:width]).transpose(1, 2)
     conv = mixer.conv1d
@@ -154,8 +209,21 @@ def _gdn_with_query(mixer, hidden):
 
 
 def _attention_with_query(mixer, hidden, positions, mask):
-    """Keep the native attention dispatch and recover the rotated query for the audio read."""
-    output, _ = mixer(hidden, position_embeddings=positions, attention_mask=mask)
+    """Keep the native attention dispatch and capture the normalized query without re-projecting."""
+    captured = []
+
+    def _capture_q(_module, _inputs, out):
+        captured.append(out)
+
+    handle = mixer.q_norm.register_forward_hook(_capture_q)
+    try:
+        output, _ = mixer(hidden, position_embeddings=positions, attention_mask=mask)
+    finally:
+        handle.remove()
+    if len(captured) == 1:
+        query = captured[0].transpose(1, 2)
+        query, _ = qwen.apply_rotary_pos_emb(query, query, *positions)
+        return output, query.transpose(1, 2)
     projected = mixer.q_proj(hidden).reshape(*hidden.shape[:2], -1, 2 * mixer.head_dim)
     query = mixer.q_norm(projected[..., :mixer.head_dim]).transpose(1, 2)
     query, _ = qwen.apply_rotary_pos_emb(query, query, *positions)
@@ -212,7 +280,7 @@ def _refiner_attention(query, keys, values, attention):
     )
 
 
-def _refiner_layer(layer, hidden, positions, mask, reverse, audio_start, attention):
+def _refiner_layer(layer, hidden, positions, mask, reverse, audio_start, attention="sdpa"):
     """Read the refiner on audio rows after the mixer, before the first residual."""
     normalized = layer.input_layernorm(hidden)
     if hasattr(layer, "self_attn"):

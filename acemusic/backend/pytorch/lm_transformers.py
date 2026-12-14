@@ -28,7 +28,7 @@ import re
 from time import perf_counter
 
 from ...lm.loop_config import loop_depth, ortho_epsilon
-from ...host.accelerator import enable_gpu_compatibility
+from ...host.accelerator import default_gpu_device, enable_gpu_compatibility, gpu_empty_cache
 from .loop_boundary import inject
 
 # Moore Threads: the compatibility layer must precede the first ``import torch`` below, or
@@ -312,9 +312,7 @@ class AceMusicFlashTransformersLM(LMStages):
         from transformers import AutoTokenizer
 
         self.dtype = SAMPLES[dtype]
-        self.device = torch.device(
-            device or ("cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu")
-        )
+        self.device = torch.device(device or default_gpu_device())
         checkpoint = Path(checkpoint)
         self.tokenizer = AutoTokenizer.from_pretrained(checkpoint, extra_special_tokens={})
         self.first, self.last = contract.validate_music_tokenizer(self.tokenizer)
@@ -433,8 +431,7 @@ class AceMusicFlashTransformersLM(LMStages):
         log.info("releasing the language model weights")
         self.model = None
         self.config = None
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        gpu_empty_cache(self.device)
 
 
 def main():

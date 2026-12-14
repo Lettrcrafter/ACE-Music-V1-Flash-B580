@@ -5,7 +5,18 @@ import os
 from pathlib import Path
 import sys
 
-from ...host.accelerator import enable_gpu_compatibility, is_gpu_type
+from ...host.accelerator import (
+    default_gpu_device,
+    enable_gpu_compatibility,
+    ensure_xpu_triton_env,
+    gpu_device_name,
+    gpu_empty_cache,
+    gpu_set_memory_fraction,
+    gpu_synchronize,
+    gpu_total_memory,
+    is_gpu_type,
+    is_xpu_type,
+)
 from ...host.loading import model_load, report_model_loads
 from ...host.encoding import utf8_streams
 from ...host.logging_setup import configure, get_logger
@@ -19,16 +30,15 @@ log = get_logger("audio/pytorch")
 
 
 def select_device(name):
-    """Use the PyTorch CUDA API for CUDA and ROCm, or Metal on an Apple GPU."""
+    """Use PyTorch CUDA/ROCm/MUSA, Intel Arc XPU, or Metal on an Apple GPU."""
     import torch
 
     if name:
-        return torch.device(name)
-    if torch.cuda.is_available():
-        return torch.device("cuda")
-    if torch.backends.mps.is_available():
-        return torch.device("mps")
-    return torch.device("cpu")
+        device = torch.device(name)
+        if is_xpu_type(device.type):
+            ensure_xpu_triton_env()
+        return device
+    return torch.device(default_gpu_device())
 
 
 def take_turns(dit, decoder, device):
@@ -42,11 +52,12 @@ def take_turns(dit, decoder, device):
 
     from .residency import Resident
 
-    dit_weights = Resident(dit.model, device)
-    decoder_weights = Resident(decoder.model, device)
+    pin_host = not is_xpu_type(device.type)
+    dit_weights = Resident(dit.model, device, pin=pin_host)
+    decoder_weights = Resident(decoder.model, device, pin=pin_host)
     # Until its first window the DiT waits in host memory, like the text encoders.
     dit_weights.leave()
-    torch.cuda.empty_cache()
+    gpu_empty_cache(device)
 
     class Dit:
         @staticmethod
@@ -62,23 +73,24 @@ def take_turns(dit, decoder, device):
         @staticmethod
         def generate(*args, **kwargs):
             decoder_weights.leave()
-            torch.cuda.empty_cache()
+            gpu_empty_cache(device)
             dit_weights.enter()
             try:
                 return dit.generate(*args, **kwargs)
             finally:
-                torch.cuda.empty_cache()
+                gpu_empty_cache(device)
 
     class Decoder:
         @staticmethod
         def iter_pcm(latent, *, start_sample=0):
             dit_weights.leave()
-            torch.cuda.empty_cache()
+            gpu_empty_cache(device)
             decoder_weights.enter()
-            for piece in decoder.iter_pcm(latent, start_sample=start_sample):
-                piece = piece.float().cpu()
-                torch.cuda.empty_cache()
-                yield piece
+            try:
+                for piece in decoder.iter_pcm(latent, start_sample=start_sample):
+                    yield piece.float().cpu()
+            finally:
+                gpu_empty_cache(device)
 
         @classmethod
         def decode(cls, latent, *, start_sample=0):
@@ -104,7 +116,7 @@ def serve(args):
     log.info(
         "PyTorch audio worker on {}{}",
         device,
-        f" ({torch.cuda.get_device_name(device)})" if is_gpu_type(device.type) else "",
+        f" ({gpu_device_name(device)})" if is_gpu_type(device.type) else "",
     )
     low_vram = is_gpu_type(device.type) and os.environ.get("ACEMUSIC_LOW_VRAM") == "1"
     if low_vram:
@@ -112,16 +124,23 @@ def serve(args):
         # One decoder chunk needs about 1.2 GiB of activations in float16, but the caching
         # allocator reserves several times that unless it is capped. Under the cap it frees
         # cached blocks before asking for more.
-        budget = float(os.environ.get("ACEMUSIC_AUDIO_VRAM_GIB", "4")) * 2**30
-        total = torch.cuda.get_device_properties(device).total_memory
-        torch.cuda.set_per_process_memory_fraction(min(1.0, budget / total), device.index or 0)
+        default_low_gib = "4.8" if (is_xpu_type(device.type) and gpu_total_memory(device) <= 13 * 2**30) else "4"
+        budget = float(os.environ.get("ACEMUSIC_AUDIO_VRAM_GIB", default_low_gib)) * 2**30
+        total = gpu_total_memory(device)
+        gpu_set_memory_fraction(min(1.0, budget / total), device)
+    elif is_gpu_type(device.type) and (
+        os.environ.get("ACEMUSIC_AUDIO_VRAM_GIB") is not None
+        or (is_xpu_type(device.type) and gpu_total_memory(device) <= 13 * 2**30)
+    ):
+        budget_gib = float(os.environ.get("ACEMUSIC_AUDIO_VRAM_GIB", "5.6"))
+        budget = budget_gib * 2**30
+        total = gpu_total_memory(device)
+        gpu_set_memory_fraction(min(1.0, budget / total), device)
+        log.info("audio worker VRAM cap: {:.2f} GiB on {}", budget_gib, device)
 
     def synchronize():
         # Include device uploads in loader timing, even on asynchronous backends.
-        if is_gpu_type(device.type):
-            torch.cuda.synchronize(device)
-        elif device.type == "mps":
-            torch.mps.synchronize()
+        gpu_synchronize(device)
 
     with report_model_loads(output, "pytorch"):
         with model_load("DiT", args.dit):

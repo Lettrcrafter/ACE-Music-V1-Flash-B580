@@ -5,6 +5,7 @@ stage; ``LMStages.run`` drives the stages, keeps the resumable token cursor and 
 """
 
 import json
+import os
 from pathlib import Path
 from queue import Queue
 import re
@@ -325,7 +326,20 @@ class LMStages:
         # Recompute on resume as well: older sessions stored the planner's estimate as a limit.
         maximum = o.get("max_duration") or contract.MAX_DURATION_SECONDS
         state["music_limit"] = contract.code_generation_budget(o.get("duration") or maximum)
+        min_dur = o.get("min_duration")
+        state["min_music_tokens"] = (
+            contract.code_generation_budget(min(min_dur, o.get("duration") or maximum)) if min_dur else 0
+        )
         state["music_id_range"] = [self.first, self.last]
+        if (
+            state.get("stage") == "music"
+            and state.get("plan")
+            and not o.get("abc")
+            and isinstance(state.get("condition"), dict)
+            and o.get("lyrics") != state["condition"].get("lyrics")
+        ):
+            state["prefix"] = self.encode(chat + state["plan"] + "\n\n")
+            state["condition"] = {**state["condition"], "lyrics": o["lyrics"]}
         if "abc_cut" in state:
             # Keep original model IDs. An ABC boundary may fall inside a text token.
             cut = state.pop("abc_cut")
@@ -353,7 +367,7 @@ class LMStages:
         # into the plan as the model writes it, in the plan's field order, so all it writes
         # after a field follows the given value.
         given = {}
-        for key in ("bpm", "keyscale", "timesignature"):
+        for key in ("bpm", "keyscale", "timesignature", "language"):
             if o.get(key) is not None:
                 value = o[key]
                 given[key] = str(int(value) if isinstance(value, float) and value.is_integer() else value)
@@ -495,15 +509,35 @@ class LMStages:
                         # A plan longer than the song may be is shortened to the maximum.
                         plan = contract.replace_cot_duration(plan, duration, units_per_second=1)
                         meta = contract.parse_cot_metadata(plan)
+                    caption_mode = (o.get("caption_mode") or os.environ.get("ACEMUSIC_CAPTION_MODE", "cot")).strip().lower()
+                    cot_caption = meta.get("caption")
+                    if caption_mode == "user":
+                        cond_caption = o["caption"]
+                        cap_source = "user_input"
+                        safe_cap = json.dumps(" ".join(o["caption"].split()), ensure_ascii=False)
+                        plan = contract.replace_cot_field(plan, "caption", safe_cap)
+                        meta = contract.parse_cot_metadata(plan)
+                    elif caption_mode == "hybrid":
+                        if cot_caption and cot_caption.strip() != o["caption"].strip():
+                            cond_caption = f"{o['caption'].strip()}\n{cot_caption.strip()}"
+                        else:
+                            cond_caption = o["caption"]
+                        cap_source = "hybrid"
+                        safe_cap = json.dumps(" ".join(cond_caption.split()), ensure_ascii=False)
+                        plan = contract.replace_cot_field(plan, "caption", safe_cap)
+                        meta = contract.parse_cot_metadata(plan)
+                    else:
+                        cond_caption = cot_caption or o["caption"]
+                        cap_source = "cot" if cot_caption else "user_input"
                     condition = {
-                        "caption": meta.get("caption") or o["caption"],
+                        "caption": cond_caption,
                         "lyrics": o["lyrics"],
                         "duration_seconds": duration,
                         "bpm": meta.get("bpm"),
                         "timesignature": meta.get("timesignature"),
                         "keyscale": meta.get("keyscale"),
                         "vocal_language": meta.get("language"),
-                        "caption_source": "cot" if meta.get("caption") else "user_input",
+                        "caption_source": cap_source,
                     }
                     state.update(
                         plan=plan,

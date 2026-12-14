@@ -18,13 +18,29 @@ import os
 
 import torch
 import torch.nn.functional as F
+from torch import nn
 
-from ....host.accelerator import is_gpu_type
+from ....host.accelerator import (
+    default_gpu_device,
+    ensure_xpu_triton_env,
+    gpu_current_stream,
+    gpu_device_context,
+    gpu_empty_cache,
+    gpu_graph,
+    gpu_graph_context,
+    gpu_has_graph,
+    gpu_stream,
+    gpu_stream_context,
+    gpu_synchronize,
+    gpu_total_memory,
+    is_gpu_type,
+    is_xpu_type,
+)
 from ....host.logging_setup import get_logger
 from .attention import decode_mode, probe_flash
 from .gdn import kernel_names
 from .model import load_looped
-from .quant import DEFAULT_BITS, quantize, requested_bits
+from .quant import DEFAULT_BITS, Int8Linear, quantize, requested_bits, triton as quant_triton
 from .state import DEFAULT_CONTEXT, GDNStateCache, StaticKVCache
 
 log = get_logger("lm/nanovllm")
@@ -37,11 +53,25 @@ class NanoVLLMRunner:
 
     def __init__(self, checkpoint, *, device=None, dtype="bfloat16", context=DEFAULT_CONTEXT, eager=None):
         self.dtype = DTYPES[dtype]
-        self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
+        self.device = torch.device(device or default_gpu_device())
+        if is_xpu_type(self.device.type):
+            ensure_xpu_triton_env()
         self.context = context
         self.flash = probe_flash(self.device, self.dtype)
+        default_split = "1" if (is_xpu_type(self.device.type) and gpu_total_memory(self.device) <= 13 * 2**30) else "0"
+        self.split_vocab = (
+            os.environ.get("ACEMUSIC_NANOVLLM_SPLIT_VOCAB", default_split) == "1"
+            and quant_triton is not None
+            and is_gpu_type(self.device.type)
+        )
+        defer = is_xpu_type(self.device.type)
         self.model, self.config, self.depth = load_looped(
-            checkpoint, device=self.device, dtype=self.dtype, context=context, flash=self.flash
+            checkpoint,
+            device=self.device,
+            dtype=self.dtype,
+            context=context,
+            flash=self.flash,
+            defer_device=defer,
         )
         # Weight-only int4 or int8 cuts the bytes a decode step must read; the head keeps its
         # rows. ``nanovllm/quant.py`` explains why bitsandbytes and torchao are not used. A
@@ -49,6 +79,17 @@ class NanoVLLMRunner:
         # chooses the runtime packing of a bfloat16 one, and it defaults to four: a decode step
         # is bound by the weight bytes it streams, and the C++ language model starts at its
         # 4-bit conversion for the same reason.
+        self._embed_cpu = None
+        self._plan_head = None
+        self._input_embed = None
+        if defer and self.split_vocab:
+            embed_w = self.model.embed.weight.detach()
+            self._embed_cpu = embed_w.to("cpu").contiguous()
+            self.model.embed = None
+            del embed_w
+            # Chunked CPU INT8 quantization avoids any GPU or host RAM spike; parked on CPU until plan stage.
+            self._plan_head = Int8Linear(self._embed_cpu)
+            self._input_embed = torch.zeros(1, 1, self.config.hidden_size, dtype=self.dtype, device=self.device)
         packed = getattr(self.model, "packed_bits", None)
         asked = requested_bits()
         if packed is None:
@@ -61,6 +102,8 @@ class NanoVLLMRunner:
                 )
             self.bits = packed
             self.quantized = getattr(self.model, "packed_layers", 0)
+        if defer:
+            self.model.to(self.device)
 
         attention = next(layer.self_attn for layer in self.model.blocks if layer.block_type == "full_attention")
         gdn = next(layer.linear_attn for layer in self.model.blocks if layer.block_type == "linear_attention")
@@ -90,7 +133,21 @@ class NanoVLLMRunner:
         # of weights per token instead of 1.07 GiB; the distribution over those rows is the
         # same one the masked full-vocabulary head produces.
         self.vocabulary = None
-        self._head = self.model.embed.weight
+        if self.split_vocab and not defer:
+            embed_w = self.model.embed.weight.detach()
+            self._embed_cpu = embed_w.to("cpu").contiguous()
+            self.model.embed = None
+            del embed_w
+            gpu_empty_cache(self.device)
+            self._plan_head = Int8Linear(self._embed_cpu)
+            self._input_embed = torch.zeros(1, 1, self.config.hidden_size, dtype=self.dtype, device=self.device)
+        if self.split_vocab:
+            self._plan_head.to(self.device)
+            self._head = self._plan_head
+        else:
+            self._head = self.model.embed.weight
+        if is_xpu_type(self.device.type):
+            gpu_empty_cache(self.device)
         self.disabled = self._eager_by_request(eager)
         self.decode_backend = decode_mode()
         self.weight_precision = {torch.bfloat16: "BF16", torch.float16: "F16"}[self.dtype]
@@ -121,6 +178,24 @@ class NanoVLLMRunner:
         stray rows are copied — no large ``index_select``, which stalls on this ROCm build
         (32 770 rows never return, 64 rows do), and no copy of the range either.
         """
+        if self.split_vocab:
+            self._head = None
+            if rows is None or len(rows) >= self._embed_cpu.shape[0]:
+                self.vocabulary = None
+                self._plan_head.to(self.device)
+                self._head = self._plan_head
+                if is_xpu_type(self.device.type):
+                    gpu_empty_cache(self.device)
+                return None
+            # Park the 548.5 MiB plan head back on host RAM while the music stage + DiT + Decoder overlap.
+            self._plan_head.to("cpu")
+            ids = list(rows)
+            idx_cpu = torch.tensor(ids, dtype=torch.int64, device="cpu")
+            self._head = self._embed_cpu.index_select(0, idx_cpu).to(self.device).contiguous()
+            self.vocabulary = torch.tensor(ids, dtype=torch.int64, device=self.device)
+            if is_xpu_type(self.device.type):
+                gpu_empty_cache(self.device)
+            return self.vocabulary
         weight = self.model.embed.weight
         if rows is None or len(rows) >= weight.shape[0]:
             self.vocabulary = None
@@ -143,6 +218,8 @@ class NanoVLLMRunner:
 
     def logits(self, hidden):
         """Scores of one hidden row over the current vocabulary (subset ids or all)."""
+        if isinstance(self._head, nn.Module):
+            return self._head(hidden)
         return F.linear(hidden, self._head)
 
     def reset(self):
@@ -166,14 +243,53 @@ class NanoVLLMRunner:
         """
         if not tokens:
             raise ValueError("the language model needs a non-empty prompt")
+        if len(tokens) + 8 > self.context:
+            raise ValueError(f"the prefix is {len(tokens)} tokens, the context is {self.context}")
         self.reset()
-        ids = torch.tensor([tokens], dtype=torch.int64, device=self.device)
-        positions = torch.arange(len(tokens), dtype=torch.int64, device=self.device)[None]
-        hidden = self.model(ids, positions, decode=False, taps=taps)
-        self.position = len(tokens)
-        if self.position + 8 > self.context:
-            raise ValueError(f"the prefix is {self.position} tokens, the context is {self.context}")
-        return self.logits(hidden[0, -1])
+        chunk_size = int(os.environ.get("ACEMUSIC_PREFILL_CHUNK", "512"))
+        if taps is not None or len(tokens) <= chunk_size:
+            ids = torch.tensor([tokens], dtype=torch.int64, device=self.device)
+            positions = torch.arange(len(tokens), dtype=torch.int64, device=self.device)[None]
+            embeds = (
+                F.embedding(torch.tensor([tokens], dtype=torch.int64, device="cpu"), self._embed_cpu).to(self.device)
+                if self.split_vocab
+                else None
+            )
+            hidden = self.model(ids, positions, decode=False, taps=taps, inputs_embeds=embeds)
+            last_row = hidden[0, -1].clone()
+            del hidden, ids, positions, embeds
+            self.position = len(tokens)
+        else:
+            first = tokens[:chunk_size]
+            ids = torch.tensor([first], dtype=torch.int64, device=self.device)
+            positions = torch.arange(len(first), dtype=torch.int64, device=self.device)[None]
+            embeds = (
+                F.embedding(torch.tensor([first], dtype=torch.int64, device="cpu"), self._embed_cpu).to(self.device)
+                if self.split_vocab
+                else None
+            )
+            hidden = self.model(ids, positions, decode=False, taps=None, inputs_embeds=embeds)
+            last_row = hidden[0, -1].clone()
+            del hidden, ids, positions, embeds
+            self.position = len(first)
+            for start in range(chunk_size, len(tokens), chunk_size):
+                block = tokens[start : start + chunk_size]
+                ids = torch.tensor([block], dtype=torch.int64, device=self.device)
+                positions = torch.arange(
+                    self.position, self.position + len(block), dtype=torch.int64, device=self.device
+                )[None]
+                embeds = (
+                    F.embedding(torch.tensor([block], dtype=torch.int64, device="cpu"), self._embed_cpu).to(self.device)
+                    if self.split_vocab
+                    else None
+                )
+                hidden = self.model(ids, positions, decode=True, taps=None, inputs_embeds=embeds)
+                last_row = hidden[0, -1].clone()
+                del hidden, ids, positions, embeds
+                self.position += len(block)
+        if is_xpu_type(self.device.type):
+            gpu_empty_cache(self.device)
+        return self.logits(last_row)
 
     @torch.inference_mode()
     def extend(self, tokens, taps=None):
@@ -192,7 +308,10 @@ class NanoVLLMRunner:
             )
         if len(tokens) == 1 and self._graph is not None and not taps:
             # A one-row block is exactly a decode step, which already has a graph.
-            self._inputs.fill_(tokens[0])
+            if self.split_vocab:
+                self._input_embed.copy_(self._embed_cpu[tokens[0]].view(1, 1, -1))
+            else:
+                self._inputs.fill_(tokens[0])
             self._positions.fill_(self.position)
             self.position += 1
             self._graph.replay()
@@ -201,7 +320,12 @@ class NanoVLLMRunner:
         positions = torch.arange(self.position, self.position + len(tokens), dtype=torch.int64, device=self.device)[
             None
         ]
-        hidden = self.model(ids, positions, decode=True, taps=taps)
+        embeds = (
+            F.embedding(torch.tensor([tokens], dtype=torch.int64, device="cpu"), self._embed_cpu).to(self.device)
+            if self.split_vocab
+            else None
+        )
+        hidden = self.model(ids, positions, decode=True, taps=taps, inputs_embeds=embeds)
         self.position += len(tokens)
         return self.logits(hidden[0])
 
@@ -236,7 +360,12 @@ class NanoVLLMRunner:
     @torch.inference_mode()
     def capture(self, warmups=2):
         """Capture one decode step of the backbone and restore what the warmups advanced."""
-        if self._graph is not None or self.disabled or not is_gpu_type(self.device.type):
+        if (
+            self._graph is not None
+            or self.disabled
+            or not is_gpu_type(self.device.type)
+            or not gpu_has_graph(self.device)
+        ):
             return self._graph is not None
         if self.position + warmups + 2 > self.context:
             log.debug(
@@ -248,23 +377,39 @@ class NanoVLLMRunner:
         # synchronise the restore at the end puts back the state the warmups left behind, and
         # every later token is decoded at the wrong position.
         saved_state = (self.gdn.snapshot(), self.kv.ctx.clone())
-        torch.cuda.synchronize()
-        stream = torch.cuda.Stream()
+        gpu_synchronize(self.device)
         try:
-            with torch.inference_mode(), torch.cuda.stream(stream):
-                for step in range(warmups):
-                    self._fill(self.position + step)
-                    self.model(self._inputs, self._positions, decode=True)
-                torch.cuda.synchronize()
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph):
+            with torch.inference_mode(), gpu_device_context(self.device):
+                stream = gpu_stream(self.device)
+                stream.wait_stream(gpu_current_stream(self.device))
+                with gpu_stream_context(self.device, stream):
+                    for step in range(warmups):
+                        self._fill(self.position + step)
+                        self.model(
+                            self._inputs,
+                            self._positions,
+                            decode=True,
+                            inputs_embeds=self._input_embed if self.split_vocab else None,
+                        )
+                gpu_current_stream(self.device).wait_stream(stream)
+                gpu_synchronize(self.device)
+                gpu_empty_cache(self.device)
+                graph = gpu_graph(self.device)
+                with gpu_graph_context(self.device, graph):
                     # The head stays outside: its row count changes per stage, and a captured
                     # shape cannot. One extra launch per token is cheaper than capturing a
                     # second graph for the music stage's 32 770 rows.
-                    self._hidden = self.model(self._inputs, self._positions, decode=True)
-                torch.cuda.synchronize()
+                    self._hidden = self.model(
+                        self._inputs,
+                        self._positions,
+                        decode=True,
+                        inputs_embeds=self._input_embed if self.split_vocab else None,
+                    )
+                gpu_synchronize(self.device)
+                if is_xpu_type(self.device.type):
+                    gpu_empty_cache(self.device)
             self._graph = graph
-            log.debug("nanovllm: captured the decode graph at position {}", self.position)
+            log.debug("nanovllm: captured the decode graph ({}) at position {}", type(graph).__name__, self.position)
             return True
         except Exception as error:
             log.warning(
@@ -278,7 +423,7 @@ class NanoVLLMRunner:
             # The warmups advanced both caches; put them back before the next real token.
             self.gdn.restore(saved_state[0])
             self.kv.ctx.copy_(saved_state[1])
-            torch.cuda.synchronize()
+            gpu_synchronize(self.device)
 
     def _fill(self, position):
         self._inputs.fill_(0)
@@ -287,21 +432,33 @@ class NanoVLLMRunner:
     @torch.inference_mode()
     def decode(self, token):
         """One token through the graph (or eagerly) and the logits of the next position."""
-        self._inputs.fill_(token)
+        if self.split_vocab:
+            self._input_embed.copy_(self._embed_cpu[token].view(1, 1, -1))
+        else:
+            self._inputs.fill_(token)
         self._positions.fill_(self.position)
         self.position += 1
         if self._graph is not None:
             self._graph.replay()
             return self.logits(self._hidden[0, -1])
-        hidden = self.model(self._inputs, self._positions, decode=True)
+        hidden = self.model(
+            self._inputs,
+            self._positions,
+            decode=True,
+            inputs_embeds=self._input_embed if self.split_vocab else None,
+        )
         return self.logits(hidden[0, -1])
 
     def release(self):
         """Drop the graph and the weights; the process usually exits right after."""
+        device = self.device
         self._graph = None
         self._head = None
+        self._plan_head = None
+        self._embed_cpu = None
+        self._input_embed = None
         self.model = None
         self.kv = None
         self.gdn = None
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        Int8Linear.clear_scratch(device)
+        gpu_empty_cache(device)

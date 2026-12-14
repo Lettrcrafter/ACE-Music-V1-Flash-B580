@@ -36,24 +36,26 @@ def program_directory(program=None):
 
 
 def library_path():
-    """The environment for a program: ``PATH`` with the ROCm runtime the pip packages hold.
+    """The environment for a program: ``PATH`` with the ROCm runtime and clean Vulkan layers.
 
     A ROCm SDK installed with pip keeps its DLLs inside the Python environment, where a
-    program started from here would not look for them on Windows. Elsewhere, or without those
-    packages, the program's own environment is enough.
+    program started from here would not look for them on Windows. On Windows, implicit
+    overlay Vulkan layers (Overwolf, Mirillis/RenderDoc, OBS hooks) can also crash compute
+    pipelines during ``vkCreateDevice``; disabling implicit layers by default avoids those
+    crashes unless the caller explicitly configures ``VK_LOADER_LAYERS_DISABLE``.
     """
     if os.name != "nt":
         return None
+    environment = dict(os.environ)
+    environment.setdefault("VK_LOADER_LAYERS_DISABLE", "~implicit~")
     directories = [
         directory
         for root in site.getsitepackages()
         if Path(root).is_dir()
         for directory in glob.glob(os.path.join(root, "_rocm_sdk_*", "bin"))
     ]
-    if not directories:
-        return None
-    environment = dict(os.environ)
-    environment["PATH"] = os.pathsep.join([*directories, environment.get("PATH", "")])
+    if directories:
+        environment["PATH"] = os.pathsep.join([*directories, environment.get("PATH", "")])
     return environment
 
 

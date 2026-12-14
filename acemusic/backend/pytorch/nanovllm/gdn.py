@@ -33,6 +33,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from .layers import Qwen35RMSNormGated, fuse
+from ..xpu_kernels import triton_causal_conv1d_fn, triton_causal_conv1d_update, triton_chunk_gated_delta_rule
 
 try:
     import triton
@@ -228,6 +229,7 @@ def fused_decode(mixed, beta, a, z, state, A_log, dt_bias, weight, eps, dtype):
     key_dim = state.shape[-2]
     bias_rows = heads * key_dim
     out = torch.empty((1, 1, heads, value_dim), dtype=dtype, device=z.device)
+    gdn_warps = 2 if (z.device.type == "xpu" and "ACEMUSIC_NANOVLLM_GDN_WARPS" not in os.environ) else GDN_WARPS
     _gdn_decode_kernel[(heads, triton.cdiv(value_dim, GDN_BV))](
         mixed,
         beta,
@@ -247,7 +249,7 @@ def fused_decode(mixed, beta, a, z, state, A_log, dt_bias, weight, eps, dtype):
         INPUT_DTYPE=tl.bfloat16 if dtype is torch.bfloat16 else tl.float16,
         OUTPUT_DTYPE=tl.bfloat16 if dtype is torch.bfloat16 else tl.float16,
         ROUND_BETA=True,
-        num_warps=GDN_WARPS,
+        num_warps=gdn_warps,
     )
     block = triton.next_power_of_2(value_dim)
     normed = torch.empty((heads * value_dim,), dtype=dtype, device=z.device)
@@ -371,7 +373,12 @@ class NativeGatedDeltaNet(nn.Module):
             # kernel is a Python loop over the sequence, though, so a block of nine rows costs
             # nine times the launches. A block therefore takes the chunked rule the prefill
             # already uses, so a verified row and the same row in a prefill agree.
-            rule = self._chunk if (length > 1 and self._chunk is not None) else _torch_recurrent
+            chunk_fn = self._chunk or (
+                triton_chunk_gated_delta_rule
+                if triton is not None and mixed.device.type == "xpu" and os.environ.get("ACEMUSIC_XPU_KERNELS", "1") != "0"
+                else None
+            )
+            rule = chunk_fn if (length > 1 and chunk_fn is not None) else _torch_recurrent
             core, last = rule(
                 *self._split(mixed),
                 g=g,
@@ -383,7 +390,12 @@ class NativeGatedDeltaNet(nn.Module):
         else:
             conv_state.copy_(F.pad(mixed, (self.conv_kernel_size - 1, 0))[:, :, -(self.conv_kernel_size - 1) :])
             mixed = self._conv(mixed)
-            rule = self._chunk if self._chunk is not None else _torch_recurrent
+            chunk_fn = self._chunk or (
+                triton_chunk_gated_delta_rule
+                if triton is not None and mixed.device.type == "xpu" and os.environ.get("ACEMUSIC_XPU_KERNELS", "1") != "0"
+                else None
+            )
+            rule = chunk_fn if chunk_fn is not None else _torch_recurrent
             core, last = rule(
                 *self._split(mixed),
                 g=g,
@@ -412,11 +424,15 @@ class NativeGatedDeltaNet(nn.Module):
     def _conv(self, mixed):
         if self._conv_fn is not None:
             return self._conv_fn(mixed, self.conv1d.weight.squeeze(1), None, activation=self.activation)
+        if triton is not None and mixed.device.type in ("xpu", "cuda") and os.environ.get("ACEMUSIC_XPU_KERNELS", "1") != "0":
+            return triton_causal_conv1d_fn(mixed, self.conv1d.weight.squeeze(1), None, activation=self.activation)
         return F.silu(self.conv1d(mixed)[:, :, : mixed.shape[-1]])
 
     def _update_conv(self, mixed, conv_state):
         if self._conv_update is not None:
             return self._conv_update(mixed, conv_state, self.conv1d.weight.squeeze(1), None, self.activation)
+        if triton is not None and mixed.device.type in ("xpu", "cuda") and os.environ.get("ACEMUSIC_XPU_KERNELS", "1") != "0":
+            return triton_causal_conv1d_update(mixed, conv_state, self.conv1d.weight.squeeze(1), None, self.activation)
         joined = torch.cat([conv_state, mixed], dim=-1).to(self.conv1d.weight.dtype)
         conv_state.copy_(joined[:, :, -conv_state.shape[-1] :])
         out = F.conv1d(joined, self.conv1d.weight, None, groups=self.conv_dim)

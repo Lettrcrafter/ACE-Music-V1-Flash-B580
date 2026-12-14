@@ -147,7 +147,14 @@ class Session:
             if not 0 <= seconds <= self.timeline.committed / SAMPLE_RATE:
                 raise ValueError("cut is outside the committed audio")
             frame = int(seconds * FRAME_RATE) // 2 * 2
-            branch = self.new_branch(root, validate_options({**self.options, "seed": seed}))
+            branch_opts = dict(self.options)
+            override_path = self.directory / "retake_override.json"
+            if override_path.exists():
+                override_opts = json.loads(override_path.read_text(encoding="utf-8"))
+                if isinstance(override_opts, dict):
+                    branch_opts.update(override_opts)
+            branch_opts["seed"] = seed
+            branch = self.new_branch(root, validate_options(branch_opts))
             pcm = np.fromfile(self.pcm, dtype="<f4").reshape(-1, 2)
             branch.timeline = self.timeline.fork(frame, pcm)
             branch.append(0, pcm[: branch.timeline.committed], retained=True)

@@ -11,6 +11,22 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .dit_tower import _refiner_layer
+
+
+def pad_and_stack_text(a: torch.Tensor, b: torch.Tensor) -> Tuple[torch.Tensor, Tuple[int, int]]:
+    """Pad two ``[1, L, D]`` text condition tensors to equal length and stack into ``[2, max_L, D]``."""
+    if a.ndim != 3 or b.ndim != 3 or a.shape[0] != 1 or b.shape[0] != 1 or a.shape[2] != b.shape[2]:
+        raise ValueError(f"Expected [1, L, D] tensors with matching width, got {tuple(a.shape)} and {tuple(b.shape)}")
+    la, lb = int(a.shape[1]), int(b.shape[1])
+    b_cast = b.to(device=a.device, dtype=a.dtype)
+    if la == lb:
+        return torch.cat((a, b_cast), dim=0), (la, lb)
+    out = a.new_zeros((2, max(la, lb), a.shape[2]))
+    out[0, :la] = a[0]
+    out[1, :lb] = b_cast[0]
+    return out, (la, lb)
+
 
 class TimestepEmbedding(nn.Module):
     def __init__(self, hidden_dim: int, frequency_embedding_size: int = 256):
@@ -192,8 +208,263 @@ class FlowText2Music(nn.Module):
         self.vocal_ref_encoder = nn.Module()
         self.vocal_ref_encoder.null_token = nn.Parameter(torch.empty(1, 1, hidden))
 
-    def forward(self, value, source, chunk_mask, music_tokens, time, prompt, lyric):
-        """Run the forward at one ODE time on one song, including its padded tail."""
+    def build_vocal_token(
+        self,
+        prompt: torch.Tensor,
+        *,
+        vocal_seed: Optional[int] = None,
+        vocal_spread: float = 0.0,
+        vocal_prompt_blend: float = 0.0,
+        neg_prompt: Optional[torch.Tensor] = None,
+        neg_vocal_weight: float = 0.0,
+    ) -> torch.Tensor:
+        """Return a norm-preserving hyperspherical vocal-reference token around ``null_token``."""
+        base = self.vocal_ref_encoder.null_token.float()
+        if vocal_spread <= 0.0 and vocal_prompt_blend <= 0.0:
+            return base.to(self.proj_in.weight.dtype)
+
+        target_norm = base.norm()
+        b_unit = F.normalize(base, dim=-1)
+        delta = torch.zeros_like(base)
+
+        if vocal_prompt_blend > 0.0:
+            with torch.no_grad():
+                p_dir = self.prompt_proj(prompt).float().mean(dim=1, keepdim=True)
+            p_orth = p_dir - (p_dir * b_unit).sum(dim=-1, keepdim=True) * b_unit
+            p_orth = F.normalize(p_orth, dim=-1)
+            if neg_prompt is not None and neg_vocal_weight > 0.0:
+                with torch.no_grad():
+                    n_dir = self.prompt_proj(neg_prompt).float().mean(dim=1, keepdim=True)
+                n_orth = n_dir - (n_dir * b_unit).sum(dim=-1, keepdim=True) * b_unit
+                n_orth = F.normalize(n_orth, dim=-1)
+                p_orth = F.normalize(p_orth - float(neg_vocal_weight) * n_orth, dim=-1)
+            delta = delta + float(vocal_prompt_blend) * p_orth
+
+        if vocal_spread > 0.0 and vocal_seed is not None:
+            gen = torch.Generator(device="cpu").manual_seed(int(vocal_seed) & 0x7FFFFFFF)
+            rand_dir = torch.randn(base.shape, generator=gen, dtype=torch.float32).to(base.device)
+            r_orth = rand_dir - (rand_dir * b_unit).sum(dim=-1, keepdim=True) * b_unit
+            r_orth = F.normalize(r_orth, dim=-1)
+            delta = delta + float(vocal_spread) * r_orth
+
+        angle = delta.norm().clamp_max(1.35)
+        if angle > 1e-6:
+            tangent_unit = delta / delta.norm().clamp_min(1e-8)
+            rotated = (torch.cos(angle) * b_unit + torch.sin(angle) * tangent_unit) * target_norm
+        else:
+            rotated = base
+        return rotated.to(self.proj_in.weight.dtype)
+
+    def can_batch_cfg(self, prompt_lens=None, lyric_lens=None) -> bool:
+        """Return whether the attached transformer tower can cleanly run a batched CFG forward."""
+        tower = getattr(self, "transformer", None)
+        if tower is None:
+            return False
+        has_padding = False
+        if prompt_lens is not None or lyric_lens is not None:
+            p_lens = [int(x) for x in prompt_lens] if prompt_lens is not None else [0, 0]
+            l_lens = [int(x) for x in lyric_lens] if lyric_lens is not None else [0, 0]
+            if len(p_lens) != len(l_lens) or len(p_lens) < 2:
+                return False
+            totals = [p + l for p, l in zip(p_lens, l_lens)]
+            has_padding = len(set(totals)) > 1
+        if not has_padding:
+            return True
+        # Left-padded batching requires SDPA attention masking and direct access to tower layers & rotary.
+        return (
+            hasattr(tower, "layers")
+            and hasattr(tower, "rotary")
+            and hasattr(tower, "norm")
+            and getattr(tower, "attention", "sdpa") == "sdpa"
+        )
+
+    def _run_tower_padded(
+        self,
+        hidden: torch.Tensor,
+        positions: Tuple[torch.Tensor, torch.Tensor],
+        attn_mask: torch.Tensor,
+        reverse: torch.Tensor,
+        audio_start: int,
+        padded_rows: Tuple[Tuple[int, int], ...],
+    ) -> torch.Tensor:
+        """Run a left-padded batch through ``self.transformer``, keeping left-pad rows strictly zero.
+
+        With left-padding rows held at zero before every layer:
+        - Even GDN layers (forward causal conv1d + GDN scan, zero bias) see zeros before token 0,
+          leaving recurrent state S == 0 at token 0 (exact match to batch=1).
+        - Odd GDN layers (reverse scan via full flip) process valid tokens strictly BEFORE left-pad
+          tokens in the causal scan, so valid outputs are exact; zeroing left-pad rows in-place
+          restores the zero invariant for the next layer without allocating full-batch copies.
+        - Self-attention layers mask left-pad keys via ``attn_mask`` and use per-sample shifted
+          rotary ``positions``; zeroing left-pad rows in-place restores the invariant.
+        - Refiner layers 18..23 attend only on ``audio_start = seq_len - length``, which aligns
+          every batch element's audio segment identically.
+        """
+        tower = self.transformer
+        has_refiner = bool(getattr(tower, "has_refiner", False))
+        bidirectional = bool(getattr(tower, "bidirectional", True))
+        attention = getattr(tower, "attention", "sdpa")
+        if has_refiner and audio_start is None:
+            raise ValueError("Refiner DiT layers require the native audio start position")
+        for index, layer in enumerate(tower.layers):
+            if has_refiner and index >= 18:
+                direction = reverse if index % 2 and hasattr(layer, "linear_attn") else None
+                hidden = _refiner_layer(layer, hidden, positions, attn_mask, direction, audio_start, attention)
+                if hasattr(layer, "self_attn") or direction is not None:
+                    for b, pad in padded_rows:
+                        hidden[b, :pad].zero_()
+            elif hasattr(layer, "self_attn"):
+                hidden = layer(hidden, position_embeddings=positions, attention_mask=attn_mask)
+                for b, pad in padded_rows:
+                    hidden[b, :pad].zero_()
+            elif bidirectional and index % 2:
+                hidden = layer(hidden[:, reverse], position_embeddings=positions)[:, reverse]
+                for b, pad in padded_rows:
+                    hidden[b, :pad].zero_()
+            else:
+                hidden = layer(hidden, position_embeddings=positions)
+        return tower.norm(hidden)
+
+    def _forward_batched(
+        self,
+        value,
+        source,
+        chunk_mask,
+        music_tokens,
+        time,
+        prompt,
+        lyric,
+        *,
+        vocal_override=None,
+        prompt_lens=None,
+        lyric_lens=None,
+    ):
+        """Run a batched forward (e.g. batch=2 for cond + uncond APG CFG) with optional variable text lengths."""
+        dtype = self.proj_in.weight.dtype
+        batch, length, _ = value.shape
+        device = value.device
+        if (
+            source.shape[:2] != (batch, length)
+            or chunk_mask.shape != (batch, length)
+            or music_tokens.shape != (batch, length)
+        ):
+            raise ValueError("Batched audio inputs must share [B, L] leading dimensions")
+        if prompt.ndim != 3 or prompt.shape[0] != batch or lyric.ndim != 3 or lyric.shape[0] != batch:
+            raise ValueError("Batched prompt and lyric tensors must have shape [B, T, D]")
+
+        pos = torch.arange(length, device=device)
+        table = self.embeddings.time_embed
+        marks = torch.where(pos % 5 == 0, (pos // 5 + 1).clamp_max(table.num_embeddings - 1), 0)
+        target_emb = self.target_proj(value.to(dtype))
+        src_emb = self.src_proj(source.to(dtype))
+        mask_emb = self.embeddings.mask_embed(chunk_mask)
+        time_emb = table(marks).unsqueeze(0).expand(batch, -1, -1)
+        audio_4d = torch.cat([target_emb, src_emb, mask_emb, time_emb], dim=-1)
+        audio_h = F.linear(audio_4d, self.proj_in.weight[:, :, 0], self.proj_in.bias)
+        music_h = self.embeddings.ace_music_token_proj(self.embeddings.ace_music_token_embed(music_tokens))
+        audio_h = audio_h + music_h
+
+        prompt_h = self.prompt_proj(prompt.to(dtype))
+        lyric_h = self.lyric_proj(lyric.to(dtype))
+        if vocal_override is None:
+            vocal = self.vocal_ref_encoder.null_token.expand(batch, -1, -1).to(prompt_h.dtype)
+        else:
+            vocal = vocal_override.to(device=device, dtype=prompt_h.dtype)
+            if vocal.shape[0] == 1 and batch > 1:
+                vocal = vocal.expand(batch, -1, -1)
+        if time.ndim == 1 and time.shape[0] == 1 and batch > 1:
+            time = time.expand(batch)
+        time_h = self.t_embed(time).unsqueeze(1).to(prompt_h.dtype)
+
+        p_max = prompt_h.shape[1]
+        l_max = lyric_h.shape[1]
+        p_lens = [p_max] * batch if prompt_lens is None else [int(x) for x in prompt_lens]
+        l_lens = [l_max] * batch if lyric_lens is None else [int(x) for x in lyric_lens]
+        if len(p_lens) != batch or len(l_lens) != batch:
+            raise ValueError("prompt_lens and lyric_lens must have one entry per batch element")
+        for p_len, l_len in zip(p_lens, l_lens):
+            if not (0 <= p_len <= p_max) or not (0 <= l_len <= l_max):
+                raise ValueError("prompt_lens/lyric_lens out of bounds for padded text tensor")
+
+        sample_lens = [p_len + l_len + 2 + length for p_len, l_len in zip(p_lens, l_lens)]
+        seq_len = max(sample_lens)
+        pads = [seq_len - s_len for s_len in sample_lens]
+        has_padding = any(pad > 0 for pad in pads)
+        audio_start = seq_len - length
+        reverse = torch.arange(seq_len - 1, -1, -1, device=device)
+
+        if not has_padding:
+            if all(p == p_max for p in p_lens) and all(l == l_max for l in l_lens):
+                packed = torch.cat([prompt_h, lyric_h, vocal, time_h, audio_h], dim=1)
+            else:
+                packed = prompt_h.new_empty((batch, seq_len, prompt_h.shape[-1]))
+                packed[:, audio_start:] = audio_h
+                for b, (p_len, l_len) in enumerate(zip(p_lens, l_lens)):
+                    if p_len:
+                        packed[b, :p_len] = prompt_h[b, :p_len]
+                    if l_len:
+                        packed[b, p_len : p_len + l_len] = lyric_h[b, :l_len]
+                    packed[b, p_len + l_len] = vocal[b, 0]
+                    packed[b, p_len + l_len + 1] = time_h[b, 0]
+            positions = self.transformer.positions(seq_len, packed.dtype)
+            hidden = self.transformer(packed, positions, reverse=reverse, audio_start=audio_start)
+        else:
+            if not self.can_batch_cfg(p_lens, l_lens):
+                raise ValueError("Attached transformer does not support variable-length padded batching")
+            packed = prompt_h.new_zeros((batch, seq_len, prompt_h.shape[-1]))
+            packed[:, audio_start:] = audio_h
+            for b, (pad, p_len, l_len) in enumerate(zip(pads, p_lens, l_lens)):
+                cur = pad
+                if p_len:
+                    packed[b, cur : cur + p_len] = prompt_h[b, :p_len]
+                    cur += p_len
+                if l_len:
+                    packed[b, cur : cur + l_len] = lyric_h[b, :l_len]
+                    cur += l_len
+                packed[b, cur] = vocal[b, 0]
+                packed[b, cur + 1] = time_h[b, 0]
+
+            ar = torch.arange(seq_len, device=device).unsqueeze(0).expand(batch, seq_len)
+            pad_t = torch.tensor(pads, device=device, dtype=torch.long).unsqueeze(1)
+            valid_2d = ar >= pad_t
+            padded_rows = tuple((b, pad) for b, pad in enumerate(pads) if pad > 0)
+            pos_ids = (ar - pad_t).clamp_min(0)
+            positions = self.transformer.rotary(torch.empty(0, device=device, dtype=packed.dtype), pos_ids)
+            attn_mask = packed.new_zeros((batch, 1, 1, seq_len)).masked_fill(~valid_2d[:, None, None, :], float("-inf"))
+            hidden = self._run_tower_padded(packed, positions, attn_mask, reverse, audio_start, padded_rows)
+
+        audio_out = hidden[:, audio_start:]
+        depatched = F.linear(audio_out, self.proj_out.weight[:, :, 0].T, self.proj_out.bias)
+        return self.flow_head(depatched)
+
+    def forward(
+        self,
+        value,
+        source,
+        chunk_mask,
+        music_tokens,
+        time,
+        prompt,
+        lyric,
+        *,
+        vocal_override=None,
+        prompt_lens=None,
+        lyric_lens=None,
+    ):
+        """Run the forward at one ODE time on one song (2D) or a batch of songs (3D)."""
+        if value.ndim == 3:
+            return self._forward_batched(
+                value,
+                source,
+                chunk_mask,
+                music_tokens,
+                time,
+                prompt,
+                lyric,
+                vocal_override=vocal_override,
+                prompt_lens=prompt_lens,
+                lyric_lens=lyric_lens,
+            )
         dtype = self.proj_in.weight.dtype
         length = len(value)
         device = value.device
@@ -213,18 +484,14 @@ class FlowText2Music(nn.Module):
 
         prompt_h = self.prompt_proj(prompt)
         lyric_h = self.lyric_proj(lyric)
-        vocal = self.vocal_ref_encoder.null_token.to(prompt_h.dtype)
-        time_h = self.t_embed(time).unsqueeze(1)
-        prompt_lens = torch.tensor([prompt_h.shape[1]], device=device)
-        lyric_lens = torch.tensor([lyric_h.shape[1]], device=device)
-        audio_lens = torch.tensor([length], device=device)
-        packed, pos_ids = pack_per_sample_flat_audio_optional_t(
-            prompt_h, lyric_h, vocal, time_h, audio_h, prompt_lens, lyric_lens, audio_lens
-        )
-        positions = self.transformer.positions(packed.shape[1], packed.dtype)
-        hidden = self.transformer(packed, positions, reverse=pos_ids[0].flip(0), audio_start=packed.shape[1] - length)
-        audio_out = extract_audio_segments_flat(
-            hidden, prompt_lens, lyric_lens, audio_lens, num_pt_tokens=1, num_vocal_tokens=1
-        )
+        vocal = (self.vocal_ref_encoder.null_token if vocal_override is None else vocal_override).to(prompt_h.dtype)
+        time_h = self.t_embed(time).unsqueeze(1).to(prompt_h.dtype)
+        # Direct single-sample concat avoids pack/extract `.item()` device-to-host sync stalls on every ODE step.
+        packed = torch.cat((prompt_h, lyric_h, vocal, time_h, audio_h.unsqueeze(0)), dim=1)
+        seq_len = packed.shape[1]
+        positions = self.transformer.positions(seq_len, packed.dtype)
+        reverse = torch.arange(seq_len - 1, -1, -1, device=device)
+        hidden = self.transformer(packed, positions, reverse=reverse, audio_start=seq_len - length)
+        audio_out = hidden[0, seq_len - length :]
         depatched = F.linear(audio_out, self.proj_out.weight[:, :, 0].T, self.proj_out.bias)
         return self.flow_head(depatched)

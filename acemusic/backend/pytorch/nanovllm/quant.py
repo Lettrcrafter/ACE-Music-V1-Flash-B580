@@ -81,12 +81,143 @@ GEMM_MAX_ROWS = int(os.environ.get("ACEMUSIC_NANOVLLM_GEMM_MAX_ROWS", "512"))
 # reads, and the C++ language model starts at its 4-bit conversion for the same reason.
 DEFAULT_BITS = 4
 
+# Reference RDNA4 (gfx1200) GEMV defaults: (block_n, chunk, warps, stages).
+RDNA4_GEMV_DEFAULTS = {
+    (4, False): (16, 1024, 8, 1),
+    (4, True): (16, 1024, 8, 1),
+    (8, False): (16, 1024, 8, 1),
+    (8, True): (16, 1024, 8, 1),
+}
+
+# Intel Arc B580 (Xe2 / BMG-G21) GEMV defaults: (block_n, chunk, warps, stages).
+# Keyed by (bits, grouped). Measured via benchmarks/bench_stage1_v2.py on live B580 XPU:
+#   - INT4: (16, 1024, 4, 2) -> 319.8 GB/s micro (1.56x vs RDNA4), 170.1 tok/s captured runner
+#   - INT8 (row): (8, 256, 2, 1) -> 331.6 GB/s micro (2.54x vs RDNA4), 118.6 tok/s captured runner (2.00x vs RDNA4)
+#   - INT8 (grouped): (32, 256, 8, 1) -> 307.3 GB/s micro (2.16x vs RDNA4)
+XE2_GEMV_DEFAULTS = {
+    (4, False): (16, 1024, 4, 2),
+    (4, True): (16, 1024, 4, 2),
+    (8, False): (8, 256, 2, 1),
+    (8, True): (32, 256, 8, 1),
+}
+
+
+@dataclass(frozen=True)
+class GemvTileConfig:
+    """Resolved Triton GEMV launch configuration for a quantized projection."""
+
+    block_n: int
+    chunk: int
+    warps: int
+    stages: int
+    stream: bool
+
+
+def _parse_pos_int(env, key):
+    raw = env.get(key)
+    if raw is None:
+        return None
+    raw = str(raw).strip()
+    if not raw:
+        return None
+    value = int(raw)
+    if value <= 0:
+        raise ValueError(f"{key} must be a positive integer, got {raw!r}")
+    return value
+
+
+def _normalize_gemv_chunk(chunk, *, in_features=None, group_size=None, must_divide_k=False):
+    """Snap ``chunk`` to a valid power of two satisfying group_size and K divisibility."""
+    c = max(1, int(chunk))
+    if c & (c - 1):
+        c = 1 << (c.bit_length() - 1)
+    min_c = int(group_size) if group_size and int(group_size) > 0 else 1
+    if c < min_c:
+        c = min_c
+    if in_features is not None and int(in_features) > 0:
+        k = int(in_features)
+        if c > k:
+            c = max(min_c, 1 << (k.bit_length() - 1))
+        if must_divide_k:
+            while c > min_c and (k % c != 0):
+                c //= 2
+            if group_size and (c % int(group_size) != 0):
+                c = int(group_size)
+    return c
+
+
+def gemv_tiles(
+    device,
+    bits,
+    *,
+    grouped=False,
+    in_features=None,
+    out_features=None,
+    group_size=None,
+    env=None,
+) -> GemvTileConfig:
+    """Select device-aware GEMV tiles (Xe2 on XPU, RDNA4 defaults elsewhere), with env overrides.
+
+    Environment overrides (always taking precedence over device defaults):
+      * ``ACEMUSIC_NANOVLLM_BLOCK`` -> ``block_n``
+      * ``ACEMUSIC_NANOVLLM_CHUNK`` -> ``chunk`` (or ``ACEMUSIC_NANOVLLM_GROUP_CHUNK`` for grouped INT8)
+      * ``ACEMUSIC_NANOVLLM_WARPS`` -> ``warps``
+      * ``ACEMUSIC_NANOVLLM_STAGES`` -> ``stages``
+      * ``ACEMUSIC_NANOVLLM_STREAM`` -> ``stream`` (always ``False`` on XPU SPIR-V)
+    """
+    dev_type = device.type if isinstance(device, torch.device) else str(device).split(":", 1)[0].lower()
+    is_xpu = dev_type == "xpu"
+    bits_int = int(bits)
+    is_grouped = bool(grouped)
+    explicit_env = env is not None
+    env_map = os.environ if env is None else env
+
+    if is_xpu:
+        default_block, default_chunk, default_warps, default_stages = XE2_GEMV_DEFAULTS.get(
+            (bits_int, is_grouped), (16, 512, 4, 1)
+        )
+    elif explicit_env:
+        default_block, default_chunk, default_warps, default_stages = RDNA4_GEMV_DEFAULTS.get(
+            (bits_int, is_grouped), (16, 1024, 8, 1)
+        )
+    else:
+        default_block = BLOCK_N
+        default_chunk = GROUP_CHUNK if (bits_int == 8 and is_grouped) else CHUNK
+        default_warps = WARPS
+        default_stages = STAGES
+
+    block_n = _parse_pos_int(env_map, "ACEMUSIC_NANOVLLM_BLOCK") or default_block
+    if bits_int == 8 and is_grouped:
+        chunk_override = _parse_pos_int(env_map, "ACEMUSIC_NANOVLLM_GROUP_CHUNK") or _parse_pos_int(
+            env_map, "ACEMUSIC_NANOVLLM_CHUNK"
+        )
+    else:
+        chunk_override = _parse_pos_int(env_map, "ACEMUSIC_NANOVLLM_CHUNK")
+    chunk = chunk_override or default_chunk
+    warps = _parse_pos_int(env_map, "ACEMUSIC_NANOVLLM_WARPS") or default_warps
+    stages = _parse_pos_int(env_map, "ACEMUSIC_NANOVLLM_STAGES") or default_stages
+
+    if is_xpu:
+        # Triton-XPU SPIR-V backend rejects CUDA PTX ".cg" cache modifiers.
+        stream = False
+    else:
+        default_stream = "1" if (True if explicit_env else STREAM) else "0"
+        stream = str(env_map.get("ACEMUSIC_NANOVLLM_STREAM", default_stream)) not in ("", "0")
+
+    must_divide_k = (bits_int == 4) or (bits_int == 8 and is_grouped)
+    eff_group = group_size if must_divide_k else None
+    chunk = _normalize_gemv_chunk(chunk, in_features=in_features, group_size=eff_group, must_divide_k=must_divide_k)
+    if bits_int == 8 and is_grouped and group_size:
+        chunk = max(chunk, int(group_size))
+
+    return GemvTileConfig(block_n=block_n, chunk=chunk, warps=warps, stages=stages, stream=stream)
+
 
 def gemm_tiles(rows):
     """Rows and output columns per program for ``rows`` activation rows."""
     if rows <= 16:
         return 16, 32
-    if rows <= 256:
+    if rows <= 512:
         return 32, 64
     return 64, 64
 
@@ -192,11 +323,74 @@ if triton is not None:
         tl.store(o_ptr + offs_m[:, None] * N + offs_n[None, :], acc, mask=(offs_m[:, None] < M) & (offs_n[None, :] < N))
 
     @triton.jit
+    def _gemm_int4_grouped(
+        x_ptr,
+        w_ptr,
+        s_ptr,
+        o_ptr,
+        z_ptr,
+        M,
+        N,
+        K: tl.constexpr,
+        GROUP_K: tl.constexpr,
+        HAS_ZP: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ):
+        """Group-factored INT4 GEMM avoiding permute/interleave and per-byte scale gathers.
+
+        Inside each group of ``GROUP_K`` columns, low nibbles store columns ``0..HALF-1``
+        and high nibbles store ``HALF..GROUP_K-1``. Both halves are contiguous, so two
+        ``tl.dot`` calls over ``HALF`` columns accumulate the exact integer dot product
+        and apply the group's scalar scale (and optional zero point) once per group.
+        """
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_m = offs_m < M
+        mask_n = offs_n < N
+        half: tl.constexpr = GROUP_K // 2
+        groups: tl.constexpr = K // GROUP_K
+        cols_h = tl.arange(0, half)
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for g in tl.range(0, groups):
+            base_k = g * GROUP_K
+            a_lo = tl.load(
+                x_ptr + offs_m[:, None] * K + (base_k + cols_h)[None, :],
+                mask=mask_m[:, None],
+                other=0.0,
+            )
+            a_hi = tl.load(
+                x_ptr + offs_m[:, None] * K + (base_k + half + cols_h)[None, :],
+                mask=mask_m[:, None],
+                other=0.0,
+            )
+            packed = tl.load(
+                w_ptr + offs_n[:, None] * (K // 2) + (g * half + cols_h)[None, :],
+                mask=mask_n[:, None],
+                other=0,
+            )
+            w_lo = ((packed & 0x0F).to(tl.float32) - 8.0).to(a_lo.dtype)
+            w_hi = ((packed >> 4).to(tl.float32) - 8.0).to(a_hi.dtype)
+            dot_g = tl.dot(a_lo, tl.trans(w_lo), out_dtype=tl.float32) + tl.dot(
+                a_hi, tl.trans(w_hi), out_dtype=tl.float32
+            )
+            if HAS_ZP:
+                zero = tl.load(z_ptr + offs_n * groups + g, mask=mask_n, other=0.0).to(tl.float32)
+                a_sum = tl.sum(a_lo.to(tl.float32), axis=1) + tl.sum(a_hi.to(tl.float32), axis=1)
+                dot_g -= a_sum[:, None] * zero[None, :]
+            scale = tl.load(s_ptr + offs_n * groups + g, mask=mask_n, other=1.0).to(tl.float32)
+            acc += dot_g * scale[None, :]
+        tl.store(o_ptr + offs_m[:, None] * N + offs_n[None, :], acc, mask=mask_m[:, None] & mask_n[None, :])
+
+    @triton.jit
     def _gemv_int8(
         x_ptr,
         w_ptr,
         s_ptr,
         o_ptr,
+        N,
         K: tl.constexpr,
         CHUNK: tl.constexpr,
         GROUP_K: tl.constexpr,
@@ -205,34 +399,37 @@ if triton is not None:
         STREAM: tl.constexpr,
         PIPE: tl.constexpr,
     ):
-        """One bf16 row times int8 ``W``: one scale per row, or one per group.
-
-        A pack-quantized checkpoint keeps the granularity it was written with (LLM
-        Compressor's W8A16 is per group), so a grouped layer reduces each scale group of the
-        chunk separately and applies its own scale, as vLLM's W8A16 Triton kernel does. The
-        ungrouped branch is the original per-row kernel and its generated code is unchanged.
-        """
+        """One bf16 row times int8 ``W``: one scale per row, or one per group."""
         rows = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = rows < N
         acc = tl.zeros([BLOCK_N], dtype=tl.float32)
         per_chunk: tl.constexpr = CHUNK // GROUP_K
         groups = K // GROUP_K
         for start in tl.range(0, K, CHUNK, num_stages=PIPE):
             cols = start + tl.arange(0, CHUNK)
+            mask_c = cols < K
             # Row-major tiles: W is contiguous along K, so neighbouring lanes read neighbours.
-            w = tl.load(w_ptr + rows[:, None] * K + cols[None, :], cache_modifier=".cg" if STREAM else "").to(
-                tl.float32
-            )
-            x = tl.load(x_ptr + cols).to(tl.float32)
+            w = tl.load(
+                w_ptr + rows[:, None] * K + cols[None, :],
+                mask=mask_n[:, None] & mask_c[None, :],
+                other=0,
+                cache_modifier=".cg" if STREAM else "",
+            ).to(tl.float32)
+            x = tl.load(x_ptr + cols, mask=mask_c, other=0.0).to(tl.float32)
             if GROUPED:
                 parts = tl.reshape(w * x[None, :], (BLOCK_N, per_chunk, GROUP_K))
                 partial = tl.sum(parts, axis=2)
-                scale = tl.load(s_ptr + rows[:, None] * groups + (start // GROUP_K + tl.arange(0, per_chunk))[None, :])
+                scale = tl.load(
+                    s_ptr + rows[:, None] * groups + (start // GROUP_K + tl.arange(0, per_chunk))[None, :],
+                    mask=mask_n[:, None],
+                    other=1.0,
+                )
                 acc += tl.sum(partial * scale, axis=1)
             else:
                 acc += tl.sum(w * x[None, :], axis=1)
         if not GROUPED:
-            acc = acc * tl.load(s_ptr + rows)
-        tl.store(o_ptr + rows, acc.to(o_ptr.dtype.element_ty))
+            acc = acc * tl.load(s_ptr + rows, mask=mask_n, other=1.0)
+        tl.store(o_ptr + rows, acc.to(o_ptr.dtype.element_ty), mask=mask_n)
 
     @triton.jit
     def _gemv_int4(
@@ -263,6 +460,7 @@ if triton is not None:
         W4A16 preset LLM Compressor writes — skip the load and the subtraction entirely.
         """
         rows = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask_n = rows < ROWS
         acc = tl.zeros([BLOCK_N], dtype=tl.float32)
         per_chunk: tl.constexpr = CHUNK // GROUP_K
         half: tl.constexpr = GROUP_K // 2
@@ -270,7 +468,10 @@ if triton is not None:
         for start in tl.range(0, K, CHUNK, num_stages=PIPE):
             cols = tl.arange(0, CHUNK // 2)
             packed = tl.load(
-                w_ptr + rows[:, None] * (K // 2) + start // 2 + cols[None, :], cache_modifier=".cg" if STREAM else ""
+                w_ptr + rows[:, None] * (K // 2) + start // 2 + cols[None, :],
+                mask=mask_n[:, None],
+                other=0,
+                cache_modifier=".cg" if STREAM else "",
             )
             low = (packed & 0x0F).to(tl.float32)
             high = (packed >> 4).to(tl.float32)
@@ -279,7 +480,11 @@ if triton is not None:
             if HAS_ZP:
                 # One zero point per (row, group): load it like the scale and broadcast it
                 # over the group's bytes, instead of gathering it per column.
-                zero = tl.load(z_ptr + rows[:, None] * groups + (start // GROUP_K + tl.arange(0, per_chunk))[None, :])
+                zero = tl.load(
+                    z_ptr + rows[:, None] * groups + (start // GROUP_K + tl.arange(0, per_chunk))[None, :],
+                    mask=mask_n[:, None],
+                    other=0.0,
+                )
                 zero = tl.reshape(
                     tl.broadcast_to(zero[:, :, None], (BLOCK_N, per_chunk, half)), (BLOCK_N, CHUNK // 2)
                 ).to(tl.float32)
@@ -292,9 +497,13 @@ if triton is not None:
             x_high = tl.load(x_ptr + first + half).to(tl.float32)
             parts = tl.reshape(low * x_low[None, :] + high * x_high[None, :], (BLOCK_N, per_chunk, half))
             partial = tl.sum(parts, axis=2)
-            scale = tl.load(s_ptr + rows[:, None] * groups + (start // GROUP_K + tl.arange(0, per_chunk))[None, :])
+            scale = tl.load(
+                s_ptr + rows[:, None] * groups + (start // GROUP_K + tl.arange(0, per_chunk))[None, :],
+                mask=mask_n[:, None],
+                other=1.0,
+            )
             acc += tl.sum(partial * scale, axis=1)
-        tl.store(o_ptr + rows, acc.to(o_ptr.dtype.element_ty))
+        tl.store(o_ptr + rows, acc.to(o_ptr.dtype.element_ty), mask=mask_n)
 
     @triton.jit
     def _gemm_int8_a8(
@@ -465,27 +674,42 @@ class _PackedLinear(nn.Module):
 
     @classmethod
     def _buffer(cls, module):
-        """One dequantization scratch per device and dtype, reused by every layer in turn."""
-        key = (str(module.qweight.device), module.out_dtype)
+        """One dequantization scratch per device and dtype, monotonically sized to avoid reallocations."""
+        dev = module.qweight.device
+        key = (dev.type, dev.index or 0, module.out_dtype)
         buffer = cls._scratch.get(key)
         shape = (module.out_features, module.in_features)
         if buffer is None or buffer.shape[0] < shape[0] or buffer.shape[1] < shape[1]:
-            buffer = torch.empty(shape, dtype=module.out_dtype, device=module.qweight.device)
+            new_m = shape[0] if buffer is None else max(buffer.shape[0], shape[0])
+            new_n = shape[1] if buffer is None else max(buffer.shape[1], shape[1])
+            buffer = torch.empty((new_m, new_n), dtype=module.out_dtype, device=dev)
             cls._scratch[key] = buffer
         return buffer
+
+    @classmethod
+    def clear_scratch(cls, device=None):
+        """Drop cached scratch tensors for ``device`` (or all devices)."""
+        if device is None:
+            cls._scratch.clear()
+            return
+        dev = torch.device(device)
+        target = (dev.type, dev.index or 0)
+        for key in [k for k in cls._scratch if (k[0], k[1]) == target]:
+            cls._scratch.pop(key, None)
 
     def forward(self, x):
         if x.numel() == x.shape[-1]:  # a single row is the decode step
             out = self.kernel(x.reshape(-1), self.qweight, self.scale, self.row)
             return out.reshape(*x.shape[:-1], self.out_features)
         rows = x.numel() // self.in_features
-        if triton is not None and rows <= self.gemm_max_rows and x.is_contiguous():
+        max_rows = 4096 if (x.device.type == "xpu" and self.bits == 8 and getattr(self, "groups", 1) == 1) else self.gemm_max_rows
+        if triton is not None and rows <= max_rows and x.is_contiguous():
             out = torch.empty((rows, self.out_features), dtype=self.out_dtype, device=x.device)
             if self.kernel_gemm(x, out, rows):
                 return out.view(*x.shape[:-1], self.out_features)
         buffer = self._buffer(self)[: self.out_features, : self.in_features]
         self._unpack(buffer)
-        return F.linear(x, buffer)
+        return F.linear(x, buffer if buffer.dtype == x.dtype else buffer.to(x.dtype))
 
     def kernel_gemm(self, x, out, rows):
         """Fused dequantize-and-multiply for ``rows > 1``; ``False`` to use the scratch."""
@@ -498,6 +722,22 @@ class Int8Linear(_PackedLinear):
     def narrow(self, weight):
         # One scale per row: groups would add a per-group gather and int8 does not need them.
         self.groups, self.group_size = 1, self.in_features
+        if weight.device.type == "cpu" and self.out_features * self.in_features > 32 * 1024 * 1024:
+            # Chunk huge CPU tables (e.g. 280845-row vocab) to avoid a multi-GiB float32 spike.
+            scale = torch.empty(self.out_features, dtype=torch.float32)
+            qweight = torch.empty((self.out_features, self.in_features), dtype=torch.int8)
+            step = 16384
+            with torch.no_grad():
+                for start in range(0, self.out_features, step):
+                    end = min(self.out_features, start + step)
+                    blk = weight[start:end].float()
+                    s = blk.abs().amax(dim=1).clamp_min(1e-8) / 127.0
+                    scale[start:end] = s
+                    qweight[start:end] = torch.round(blk / s[:, None]).clamp_(-127, 127).to(torch.int8)
+            self.register_buffer("scale", scale, persistent=False)
+            self.register_buffer("qweight", qweight.contiguous(), persistent=False)
+            self.zero = None
+            return
         block = weight.float().reshape(self.out_features, 1, self.in_features)
         scale = block.abs().amax(dim=(1, 2)).clamp_min(1e-8) / 127.0
         self.register_buffer("scale", scale, persistent=False)
@@ -519,26 +759,34 @@ class Int8Linear(_PackedLinear):
             if self.groups == 1:
                 buffer.mul_(self.scale[:, None].to(buffer.dtype))
             else:
-                buffer.view(self.out_features, self.groups, self.group_size).mul_(
+                buffer.contiguous().view(self.out_features, self.groups, self.group_size).mul_(
                     self.scale[:, :, None].to(buffer.dtype)
                 )
 
     def kernel(self, x, weight, scale, out):
         grouped = self.groups > 1
-        chunk = max(self.group_size, GROUP_CHUNK) if grouped else CHUNK
-        _gemv_int8[(self.out_features // BLOCK_N,)](
+        cfg = gemv_tiles(
+            weight.device,
+            self.bits,
+            grouped=grouped,
+            in_features=self.in_features,
+            out_features=self.out_features,
+            group_size=self.group_size if grouped else None,
+        )
+        _gemv_int8[(triton.cdiv(self.out_features, cfg.block_n),)](
             x,
             weight,
             scale,
             out,
+            self.out_features,
             K=self.in_features,
-            CHUNK=chunk,
-            GROUP_K=self.group_size if grouped else chunk,
+            CHUNK=cfg.chunk,
+            GROUP_K=self.group_size if grouped else cfg.chunk,
             GROUPED=grouped,
-            BLOCK_N=BLOCK_N,
-            STREAM=STREAM,
-            PIPE=STAGES,
-            num_warps=WARPS,
+            BLOCK_N=cfg.block_n,
+            STREAM=cfg.stream,
+            PIPE=cfg.stages,
+            num_warps=cfg.warps,
         )
         return out
 
@@ -612,7 +860,15 @@ class Int4Linear(_PackedLinear):
             view.mul_(self.scale[:, :, None].to(buffer.dtype))
 
     def kernel(self, x, weight, scale, out):
-        _gemv_int4[(self.out_features // BLOCK_N,)](
+        cfg = gemv_tiles(
+            weight.device,
+            self.bits,
+            grouped=True,
+            in_features=self.in_features,
+            out_features=self.out_features,
+            group_size=self.group_size,
+        )
+        _gemv_int4[(triton.cdiv(self.out_features, cfg.block_n),)](
             x,
             weight,
             scale,
@@ -620,19 +876,45 @@ class Int4Linear(_PackedLinear):
             self.zero if self.zero is not None else scale,
             K=self.in_features,
             ROWS=self.out_features,
-            CHUNK=CHUNK,
+            CHUNK=cfg.chunk,
             GROUP_K=self.group_size,
-            BLOCK_N=BLOCK_N,
-            STREAM=STREAM,
+            BLOCK_N=cfg.block_n,
+            STREAM=cfg.stream,
             HAS_ZP=self.zero is not None,
-            PIPE=STAGES,
-            num_warps=WARPS,
+            PIPE=cfg.stages,
+            num_warps=cfg.warps,
         )
         return out
 
     def kernel_gemm(self, x, out, rows):
-        chunk = min(GEMM_CHUNK, self.in_features)
         block_m, block_n = gemm_tiles(rows)
+        use_grouped_xpu = (
+            x.device.type == "xpu"
+            and rows <= 128
+            and self.group_size >= 32
+            and (self.group_size & (self.group_size - 1)) == 0
+            and self.in_features % self.group_size == 0
+            and os.environ.get("ACEMUSIC_NANOVLLM_XPU_FAST_GEMM", "1") != "0"
+        )
+        if use_grouped_xpu:
+            _gemm_int4_grouped[(triton.cdiv(rows, block_m), triton.cdiv(self.out_features, block_n))](
+                x,
+                self.qweight,
+                self.scale,
+                out,
+                self.zero if self.zero is not None else self.scale,
+                rows,
+                self.out_features,
+                K=self.in_features,
+                GROUP_K=self.group_size,
+                HAS_ZP=self.zero is not None,
+                BLOCK_M=block_m,
+                BLOCK_N=block_n,
+                num_warps=4,
+                num_stages=1,
+            )
+            return True
+        chunk = min(GEMM_CHUNK, self.in_features)
         _gemm_int4[(triton.cdiv(rows, block_m), triton.cdiv(self.out_features, block_n))](
             x,
             self.qweight,
@@ -708,19 +990,27 @@ class Int8A8Linear(_PackedLinear):
             buffer.mul_(self.scale[:, None].to(buffer.dtype))
 
     def kernel(self, x, weight, scale, out):
-        _gemv_int8[(self.out_features // BLOCK_N,)](
+        cfg = gemv_tiles(
+            weight.device,
+            self.bits,
+            grouped=False,
+            in_features=self.in_features,
+            out_features=self.out_features,
+        )
+        _gemv_int8[(triton.cdiv(self.out_features, cfg.block_n),)](
             x,
             weight,
             self.scale,
             out,
+            self.out_features,
             K=self.in_features,
-            CHUNK=CHUNK,
-            GROUP_K=CHUNK,
+            CHUNK=cfg.chunk,
+            GROUP_K=cfg.chunk,
             GROUPED=False,
-            BLOCK_N=BLOCK_N,
-            STREAM=STREAM,
-            PIPE=STAGES,
-            num_warps=WARPS,
+            BLOCK_N=cfg.block_n,
+            STREAM=cfg.stream,
+            PIPE=cfg.stages,
+            num_warps=cfg.warps,
         )
         return out
 

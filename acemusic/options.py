@@ -1,6 +1,7 @@
 """Generation options of one request, as the command line, the service and saved songs hold them."""
 
 import math
+import os
 import re
 import secrets
 
@@ -96,13 +97,15 @@ def validate_options(values: dict) -> dict:
     out["bpm"] = None if bpm is None or bpm == "" else float(bpm)
     if out["bpm"] is not None and not 0.08 <= out["bpm"] <= 300:
         raise ValueError("bpm must be finite and between 0.08 and 300")
-    for name in ("keyscale", "timesignature"):
+    for name in ("keyscale", "timesignature", "language"):
         out[name] = str(values.get(name) or "").strip() or None
     seed = values.get("seed")
     # No seed, or a negative one (the page's default is -1), draws one here. The drawn value
     # is stored with the session, so the song can be reproduced from its saved inputs.
     out["seed"] = secrets.randbits(32) if seed is None or seed == "" or int(seed) < 0 else int(seed)
-    out["redo"] = int(values.get("redo", 16))
+    raw_redo = values.get("redo")
+    redo_def = int(os.environ.get("ACEMUSIC_REDO", "16") or "16")
+    out["redo"] = redo_def if raw_redo in (None, "") else int(raw_redo)
     if out["redo"] not in (12, 16, 32):
         raise ValueError("redo must be 12, 16 or 32")
     out["sampler"] = values.get("sampler", "ab3")
@@ -119,10 +122,16 @@ def validate_options(values: dict) -> dict:
         out["fixed_window"] = True
     # Streaming renders windows while the music tokens arrive; otherwise the whole song is
     # rendered once after the last token.
-    out["streaming"] = values.get("streaming", True) not in (False, "false", "off", "0", 0)
+    raw_streaming = values.get("streaming", True)
+    if raw_streaming in (None, ""):
+        out["streaming"] = True
+    elif isinstance(raw_streaming, str):
+        out["streaming"] = raw_streaming.strip().lower() not in ("false", "off", "0", "no")
+    else:
+        out["streaming"] = raw_streaming not in (False, 0)
     raw_cfg = values.get("cfg_scale")
     out["cfg_scale"] = 1.0 if raw_cfg in (None, "") else float(raw_cfg)  # evaluated: no guidance
-    if not 1 <= out["cfg_scale"] <= 20:
+    if not math.isfinite(out["cfg_scale"]) or not 1 <= out["cfg_scale"] <= 20:
         raise ValueError("DiT guidance scale must be between 1 and 20")
     out["sampling"] = validate_sampling(values)
     # A given musical score (ABC), for a cover: the language model writes its plan, then takes
@@ -149,4 +158,70 @@ def validate_options(values: dict) -> dict:
     out["score_batch"] = int(values.get("score_batch", 4))
     if out["score_batch"] not in (4, 8):
         raise ValueError("ABC render batch must be 4 or 8 bars")
+
+    # Vocal diversity, caption preservation, and APG guidance controls
+    cap_default = os.environ.get("ACEMUSIC_CAPTION_MODE", "cot").strip().lower()
+    if cap_default not in ("cot", "user", "hybrid"):
+        cap_default = "cot"
+    cap_mode = str(values.get("caption_mode") or cap_default).strip().lower()
+    if cap_mode not in ("cot", "user", "hybrid"):
+        raise ValueError("caption_mode must be 'cot', 'user', or 'hybrid'")
+    out["caption_mode"] = cap_mode
+
+    for sname in ("dit_seed", "vocal_seed"):
+        sval = values.get(sname)
+        out[sname] = None if sval is None or sval == "" or int(sval) < 0 else int(sval)
+
+    raw_spread = values.get("vocal_spread")
+    spread_def = float(os.environ.get("ACEMUSIC_VOCAL_SPREAD", "0.0") or "0.0")
+    out["vocal_spread"] = spread_def if raw_spread in (None, "") else float(raw_spread)
+    if not math.isfinite(out["vocal_spread"]) or not 0.0 <= out["vocal_spread"] <= 1.5:
+        raise ValueError("vocal_spread must be between 0.0 and 1.5")
+
+    raw_blend = values.get("vocal_prompt_blend")
+    blend_def = float(os.environ.get("ACEMUSIC_VOCAL_PROMPT_BLEND", "0.0") or "0.0")
+    out["vocal_prompt_blend"] = blend_def if raw_blend in (None, "") else float(raw_blend)
+    if not math.isfinite(out["vocal_prompt_blend"]) or not 0.0 <= out["vocal_prompt_blend"] <= 0.8:
+        raise ValueError("vocal_prompt_blend must be between 0.0 and 0.8")
+
+    raw_cstart = values.get("cfg_interval_start")
+    cstart_def = float(os.environ.get("ACEMUSIC_CFG_INTERVAL_START", "0.20") or "0.20")
+    out["cfg_interval_start"] = cstart_def if raw_cstart in (None, "") else float(raw_cstart)
+    raw_cend = values.get("cfg_interval_end")
+    cend_def = float(os.environ.get("ACEMUSIC_CFG_INTERVAL_END", "1.0") or "1.0")
+    out["cfg_interval_end"] = cend_def if raw_cend in (None, "") else float(raw_cend)
+    if not (
+        math.isfinite(out["cfg_interval_start"])
+        and math.isfinite(out["cfg_interval_end"])
+        and 0.0 <= out["cfg_interval_start"] <= out["cfg_interval_end"] <= 1.0
+    ):
+        raise ValueError("cfg_interval_start/end must satisfy 0 <= start <= end <= 1")
+    raw_drop = values.get("cfg_drop_lyrics", False)
+    if isinstance(raw_drop, str):
+        out["cfg_drop_lyrics"] = raw_drop.strip().lower() in ("true", "on", "1", "yes")
+    else:
+        out["cfg_drop_lyrics"] = raw_drop in (True, 1)
+
+    raw_min_dur = values.get("min_duration")
+    if raw_min_dur in (None, ""):
+        out["min_duration"] = None
+    else:
+        min_sec = float(raw_min_dur)
+        if not math.isfinite(min_sec) or not 0.0 <= min_sec <= MAX_DURATION_SECONDS:
+            raise ValueError(f"min_duration must be finite and between 0 and {MAX_DURATION_SECONDS}")
+        cap = out["duration"] if out["duration"] is not None else out["max_duration"]
+        out["min_duration"] = min(min_sec, cap) if cap is not None else min_sec
+
+    neg_cap = str(values.get("negative_caption") or "").strip()
+    if len(neg_cap) > 1000:
+        raise ValueError("negative_caption must fit 1000 characters")
+    out["negative_caption"] = neg_cap or None
+
+    raw_neg_w = values.get("negative_vocal_weight")
+    if raw_neg_w in (None, ""):
+        out["negative_vocal_weight"] = 0.65 if out["negative_caption"] is not None else 0.0
+    else:
+        out["negative_vocal_weight"] = float(raw_neg_w)
+    if not math.isfinite(out["negative_vocal_weight"]) or not 0.0 <= out["negative_vocal_weight"] <= 1.5:
+        raise ValueError("negative_vocal_weight must be between 0.0 and 1.5")
     return out

@@ -118,6 +118,42 @@ def eligible(module):
     return isinstance(module, nn.Linear) and module.in_features % 64 == 0 and module.out_features % 64 == 0
 
 
+def triton_available():
+    """Whether our Triton-XPU weight-only Linear kernels are available."""
+    try:
+        from .nanovllm.quant import Int8Linear, triton  # noqa: F401
+    except Exception:
+        return False
+    return triton is not None
+
+
+def triton_quantize(tower, bits=8):
+    """Replace eligible Linear layers with Triton weight-only packed linears (no activation quant).
+
+    Used on Intel Arc XPU where bitsandbytes is absent. Requires ``in_features`` aligned to
+    the decode kernel chunk size (512 for W8A16 on XPU, 1024 for W4A16) and ``out_features``
+    divisible by 64 so both single-token GEMV and multi-token GEMM stay strictly in-bounds.
+    """
+    if bits not in (4, 8):
+        return 0
+    from .nanovllm.quant import Int4Linear, Int8Linear
+
+    kind = Int8Linear if bits == 8 else Int4Linear
+    k_align = 1024 if bits == 4 else 512
+    replaced = 0
+    for name, module in list(tower.named_modules()):
+        if (
+            not isinstance(module, nn.Linear)
+            or module.bias is not None
+            or module.in_features % k_align != 0
+            or module.out_features % 64 != 0
+        ):
+            continue
+        tower.set_submodule(name, kind(module.weight.detach()))
+        replaced += 1
+    return replaced
+
+
 def available():
     """Whether the quantization backend can be imported."""
     try:

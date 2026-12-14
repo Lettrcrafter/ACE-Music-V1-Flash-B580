@@ -16,19 +16,27 @@ from torch import nn
 from transformers import AutoTokenizer
 
 from ...lm.conditions import Condition, format_condition
-from ...host.accelerator import is_gpu_type
+from ...host.accelerator import gpu_empty_cache, gpu_synchronize, is_gpu_type, is_xpu_type
 from ...host.logging_setup import get_logger
 from ...timeline import WINDOW_FRAMES
 from . import compiled
 from . import encoder_quant
 from .compiled import Compiled
-from .dit_model import FlowText2Music
+from .dit_model import FlowText2Music, pad_and_stack_text
 from .dit_noise import seeded_noise
 from .dit_sampling import flow_sample
 from .dit_tower import Tower, kernel_name, load_kernels
 from .residency import Resident
 
 log = get_logger("dit")
+
+
+def batched_cfg_enabled(device) -> bool:
+    """Read ``ACEMUSIC_BATCHED_CFG``; defaults ON on GPU, OFF on CPU unless explicitly set."""
+    raw = os.environ.get("ACEMUSIC_BATCHED_CFG")
+    if raw is None or raw.strip() == "":
+        return is_gpu_type(torch.device(device).type)
+    return raw.strip().lower() not in ("0", "false", "off", "no")
 
 
 def map_tensors(path):
@@ -67,7 +75,15 @@ class AceMusicFlashDiT:
         self.tokenizer = AutoTokenizer.from_pretrained(assets / "tokenizer", local_files_only=True)
         # ACEMUSIC_LOW_VRAM=1: the two text encoders (2.8 GiB) run once per song, so they
         # wait in host memory and visit the GPU only while a new condition is encoded.
+        # ACEMUSIC_PARK_ENCODERS=1 (default enabled on Intel XPU): parks only the two
+        # text encoders on host RAM while keeping the DiT backbone and audio decoder
+        # resident in VRAM, avoiding per-window PCIe swaps under the 12 GB WDDM ceiling.
         self.low_vram = is_gpu_type(self.device.type) and os.environ.get("ACEMUSIC_LOW_VRAM") == "1"
+        park_env = os.environ.get("ACEMUSIC_PARK_ENCODERS")
+        self.park_encoders = self.low_vram or (
+            is_gpu_type(self.device.type)
+            and (park_env == "1" if park_env is not None else is_xpu_type(self.device.type))
+        )
         kernels = load_kernels(self.device)
         self.gdn_backend = kernel_name(kernels[1])
         self.conv_backend = kernel_name(kernels[0]) if kernels[0] is not None else None
@@ -100,6 +116,19 @@ class AceMusicFlashDiT:
         # keeps ``mlp.down_proj`` wide), the token tables never quantized and always on the
         # host (encoder_quant.py).
         encoder_bits = encoder_quant.requested_bits() if encoder_quant.available() else 0
+        triton_encoder_bits = 0
+        if (
+            encoder_bits == 0
+            and is_xpu_type(self.device.type)
+            and os.environ.get("ACEMUSIC_XPU_KERNELS", "1") != "0"
+            and encoder_quant.triton_available()
+        ):
+            raw_enc = os.environ.get("ACEMUSIC_ENCODER_BITS")
+            if raw_enc is None or raw_enc.strip() == "":
+                triton_encoder_bits = 8
+            else:
+                req = encoder_quant.requested_bits()
+                triton_encoder_bits = req if req in (0, 4, 8) else 8
         for name, prefix in (("prompt", "prompt_encoder"), ("lyric", "lyrics_encoder")):
             # Low-VRAM mode: the encoders (2.8 GiB) run once per song. Their host copy is the
             # read-only file mapping itself, so they take no anonymous RAM. On this 16 GB
@@ -111,15 +140,18 @@ class AceMusicFlashDiT:
                 f"{prefix}.norm.weight",
                 config["text_tower"],
                 bidirectional=False,
-                host=self.low_vram,
+                host=self.park_encoders,
             )
             # The table stays on the host in every mode: it costs 485 MiB per encoder and a
             # song looks up a few hundred rows, so a lookup uploads those rows instead.
             embedding = nn.Embedding.from_pretrained(tensors.pop(f"{prefix}.embed_tokens.weight"))
             self.encoders[name] = (embedding, tower)
-            if self.low_vram:
+            if triton_encoder_bits:
+                replaced = encoder_quant.triton_quantize(tower, triton_encoder_bits)
+                log.debug("{} encoder (triton): {} Linear layers at {} bits", name, replaced, triton_encoder_bits)
+            if self.park_encoders:
                 self._residents[name] = Resident(tower, self.device, pin=False)
-            if encoder_bits and not self.low_vram:
+            if encoder_bits and not self.park_encoders:
                 # Parking already frees the whole tower, and bitsandbytes modules do not move
                 # between devices cleanly, so the two are never combined.
                 replaced = encoder_quant.quantize(tower, encoder_bits)
@@ -131,9 +163,9 @@ class AceMusicFlashDiT:
             config["tower"],
             bidirectional=True,
         )
-        # The empty-text embeddings serve guidance; generation here runs at guidance scale one.
-        for key in ("prompt_null_emb", "lyrics_null_emb"):
-            tensors.pop(key)
+        # Retain learned null conditioning embeddings for APG flow guidance (cfg_scale > 1.0).
+        self.prompt_null_emb = tensors.pop("prompt_null_emb").to(self.device)
+        self.lyrics_null_emb = tensors.pop("lyrics_null_emb").to(self.device)
         self.silence = tensors.pop("silence_latents")[0].to(self.device)
         state = {key.removeprefix("model."): value for key, value in tensors.items()}
         with torch.device("meta"):
@@ -155,7 +187,10 @@ class AceMusicFlashDiT:
             for module in self.encoders[name]:
                 module.to(device)
         if device == "cpu":
-            torch.cuda.empty_cache()
+            encoder_quant.triton_available() and __import__(
+                "acemusic.backend.pytorch.nanovllm.quant", fromlist=["_PackedLinear"]
+            )._PackedLinear.clear_scratch(self.device)
+            gpu_empty_cache(self.device)
 
     def prefetch_condition(self):
         """Start paging the parked encoder towers in from their file mapping (low-VRAM mode).
@@ -205,18 +240,42 @@ class AceMusicFlashDiT:
         return {"prefetch": True, "bytes": sum(size for _, size in ranges)}
 
     def _sync(self):
-        if is_gpu_type(self.device.type):
-            torch.cuda.synchronize(self.device)
-        elif self.device.type == "mps":
-            torch.mps.synchronize()
+        gpu_synchronize(self.device)
 
-    def _conditions(self, request):
-        """Tokenize and encode caption and lyrics with their respective causal towers."""
-        texts = format_condition(Condition(**request))
-        hidden = []
-        hits = {}
+    def _conditions(self, request, *, negative_caption=None, return_negative=False):
+        """Tokenize and encode caption (+ optional negative caption) and lyrics in one visit per tower."""
+        base_request = dict(request)
+        embedded_neg = base_request.pop("negative_caption", None)
+        raw_neg = negative_caption if negative_caption is not None else embedded_neg
+        neg_cap = str(raw_neg).strip() if raw_neg is not None else ""
+
+        pos_prompt_text, lyric_text = format_condition(Condition(**base_request))
+        neg_prompt_text = None
+        if neg_cap:
+            neg_prompt_text, _ = format_condition(Condition(**{**base_request, "caption": neg_cap}))
+
+        prompt_texts = [pos_prompt_text]
+        if neg_prompt_text is not None and neg_prompt_text != pos_prompt_text:
+            prompt_texts.append(neg_prompt_text)
+
+        encoder_jobs = (
+            ("prompt", prompt_texts, 512),
+            ("lyric", [lyric_text], 2048),
+        )
+        hits = {
+            "prompt": pos_prompt_text in self.text_cache["prompt"],
+            "lyric": lyric_text in self.text_cache["lyric"],
+        }
+        if neg_prompt_text is not None:
+            hits["negative_prompt"] = neg_prompt_text in self.text_cache["prompt"]
+
+        any_miss = any(
+            text not in self.text_cache[name]
+            for name, texts, _ in encoder_jobs
+            for text in texts
+        )
         home = None
-        if self.low_vram and any(text not in self.text_cache[name] for name, text in zip(("prompt", "lyric"), texts)):
+        if self.low_vram and any_miss:
             # An encoder takes the room of the DiT while it runs, then gives it back.
             home = next(self.model.parameters()).device
             self.model.to("cpu")
@@ -230,54 +289,71 @@ class AceMusicFlashDiT:
                 phases[label] = round(perf_counter() - began, 4)
             return perf_counter()
 
-        for name, text, limit in zip(("prompt", "lyric"), texts, (512, 2048)):
-            cache = self.text_cache[name]
-            hits[name] = text in cache
-            if not hits[name]:
-                began = perf_counter()
-                embed, tower = self.encoders[name]
-                ids = self.tokenizer(
-                    text, add_special_tokens=False, truncation=True, max_length=limit, return_tensors="pt"
-                ).input_ids.to(embed.weight.device)
-                began = mark(f"{name}_tokenize", began)
-                if profile and name in self._residents:
-                    # Read one element per 4 KiB page of the host copy: page-in cost alone.
-                    for _, _, host, _ in self._residents[name].slots:
-                        flat = host.view(-1)
-                        flat[:: max(1, 4096 // flat.element_size())].float().sum()
-                    began = mark(f"{name}_pagein", began)
-                if self.low_vram:
-                    self._park(name, self.device)
-                began = mark(f"{name}_upload", began)
-                tokens = embed(ids).to(self.device)
-                encoded = tower(tokens, tower.positions(ids.shape[1], tokens.dtype))
-                if not torch.isfinite(encoded).all():
-                    # bitsandbytes' int8 path quantizes activations, and an activation large
-                    # enough makes that GEMM return NaN without raising (encoder_quant.py).
-                    raise RuntimeError(
-                        f"The {name} encoder produced a non-finite condition with "
-                        f"ACEMUSIC_ENCODER_BITS={encoder_quant.requested_bits()}; "
-                        f"set it to 4 (the default) or 0 to keep the encoders in bfloat16"
-                    )
-                cache[text] = encoded
-                began = mark(f"{name}_encode", began)
-                if self.low_vram:
-                    del tokens
-                    self._park(name, "cpu")
-                mark(f"{name}_park", began)
-                if len(cache) > 8:
+        try:
+            for name, texts, limit in encoder_jobs:
+                cache = self.text_cache[name]
+                missing = [text for text in texts if text not in cache]
+                if missing:
+                    began = perf_counter()
+                    embed, tower = self.encoders[name]
+                    tokenized = [
+                        (
+                            text,
+                            self.tokenizer(
+                                text, add_special_tokens=False, truncation=True, max_length=limit, return_tensors="pt"
+                            ).input_ids.to(embed.weight.device),
+                        )
+                        for text in missing
+                    ]
+                    began = mark(f"{name}_tokenize", began)
+                    if profile and name in self._residents:
+                        # Read one element per 4 KiB page of the host copy: page-in cost alone.
+                        for _, _, host, _ in self._residents[name].slots:
+                            flat = host.view(-1)
+                            flat[:: max(1, 4096 // flat.element_size())].float().sum()
+                        began = mark(f"{name}_pagein", began)
+                    if self.park_encoders:
+                        self._park(name, self.device)
+                    began = mark(f"{name}_upload", began)
+                    try:
+                        for text, ids in tokenized:
+                            tokens = embed(ids).to(self.device)
+                            encoded = tower(tokens, tower.positions(ids.shape[1], tokens.dtype))
+                            del tokens
+                            if not torch.isfinite(encoded).all():
+                                # bitsandbytes' int8 path quantizes activations, and an activation large
+                                # enough makes that GEMM return NaN without raising (encoder_quant.py).
+                                raise RuntimeError(
+                                    f"The {name} encoder produced a non-finite condition with "
+                                    f"ACEMUSIC_ENCODER_BITS={encoder_quant.requested_bits()}; "
+                                    f"set it to 4 (the default) or 0 to keep the encoders in bfloat16"
+                                )
+                            cache[text] = encoded
+                    finally:
+                        began = mark(f"{name}_encode", began)
+                        if self.park_encoders:
+                            self._park(name, "cpu")
+                        mark(f"{name}_park", began)
+                for text in texts:
+                    cache.move_to_end(text)
+                while len(cache) > max(8, len(texts)):
                     cache.popitem(last=False)
-            cache.move_to_end(text)
-            hidden.append(cache[text])
-        if home is not None:
-            self.model.to(home)
-        return hidden, hits
+        finally:
+            if home is not None:
+                self.model.to(home)
+
+        prompt_out = self.text_cache["prompt"][pos_prompt_text]
+        lyric_out = self.text_cache["lyric"][lyric_text]
+        if return_negative:
+            neg_out = self.text_cache["prompt"][neg_prompt_text] if neg_prompt_text is not None else None
+            return [prompt_out, lyric_out, neg_out], hits
+        return [prompt_out, lyric_out], hits
 
     @torch.inference_mode()
-    def prepare_condition(self, condition):
-        """Warm the two encoders before the first music-token window arrives."""
+    def prepare_condition(self, condition, *, negative_caption=None):
+        """Warm the two encoders (including optional negative_caption) before Window 0 arrives."""
         started = perf_counter()
-        _, hits = self._conditions(condition)
+        _, hits = self._conditions(condition, negative_caption=negative_caption)
         self._sync()
         finished = perf_counter()
         result = {"seconds": finished - started, "finished_at": finished, "cache_hits": hits}
@@ -299,6 +375,14 @@ class AceMusicFlashDiT:
         sampler="ab3",
         full_context=False,
         noise=None,
+        vocal_seed=None,
+        vocal_spread=0.0,
+        vocal_prompt_blend=0.0,
+        cfg_interval_start=0.20,
+        cfg_interval_end=1.0,
+        cfg_drop_lyrics=False,
+        negative_caption=None,
+        negative_vocal_weight=0.0,
     ):
         """Denoise a single music-token sequence. Session steps count solver intervals."""
         started = perf_counter()
@@ -309,11 +393,41 @@ class AceMusicFlashDiT:
             raise ValueError("Invalid reference or overlap for DiT generation")
         if not full_context and frames > WINDOW_FRAMES:
             raise ValueError("music-token input exceeds one streaming window")
-        if scale != 1.0:
-            raise ValueError("The evaluated Flash DiT recipe uses guidance scale one")
-        (prompt, lyric), hits = self._conditions(condition)
+        scale_val = float(scale)
+        if not math.isfinite(scale_val) or not 1.0 <= scale_val <= 20.0:
+            raise ValueError("DiT guidance scale must be between 1 and 20")
+        c_start = float(cfg_interval_start)
+        c_end = float(cfg_interval_end)
+        if not (math.isfinite(c_start) and math.isfinite(c_end) and 0.0 <= c_start <= c_end <= 1.0):
+            raise ValueError("cfg_interval_start/end must satisfy 0 <= start <= end <= 1")
+        (prompt, lyric, neg_prompt), hits = self._conditions(
+            condition, negative_caption=negative_caption, return_negative=True
+        )
         self._sync()
         condition_seconds = perf_counter() - started
+
+        neg_w = float(negative_vocal_weight or 0.0)
+        vocal_vec = self.model.build_vocal_token(
+            prompt,
+            vocal_seed=vocal_seed,
+            vocal_spread=float(vocal_spread or 0.0),
+            vocal_prompt_blend=float(vocal_prompt_blend or 0.0),
+            neg_prompt=neg_prompt,
+            neg_vocal_weight=neg_w,
+        )
+        use_apg = scale_val > 1.0
+        if use_apg:
+            null_prompt = neg_prompt if neg_prompt is not None else self.prompt_null_emb.unsqueeze(0).to(prompt.dtype)
+            uncond_lyric = self.lyrics_null_emb.unsqueeze(0).to(lyric.dtype) if cfg_drop_lyrics else lyric
+            uncond_vocal = (
+                self.model.build_vocal_token(neg_prompt, vocal_spread=0.0, vocal_prompt_blend=0.25)
+                if neg_prompt is not None
+                else None
+            )
+            apg_momentum = float(self.settings.get("apg_momentum", -0.75))
+            apg_eta = float(self.settings.get("apg_eta", 0.0))
+            apg_norm = float(self.settings.get("apg_norm_threshold", 2.5))
+            apg_buf = [None]
 
         # The full-song recipe repeats the final token and inserts one silence row for odd lengths.
         padded = frames + (frames % 2 if full_context else 0)
@@ -339,14 +453,97 @@ class AceMusicFlashDiT:
         chunk_mask = mask.long()
         locked = len(reference) - redo
 
+        use_batched_cfg = False
+        prompt_2 = lyric_2 = vocal_2 = source_2 = chunk_mask_2 = codes_2 = None
+        prompt_lens_2 = lyric_lens_2 = None
+        if use_apg and batched_cfg_enabled(device):
+            try:
+                prompt_2, prompt_lens_2 = pad_and_stack_text(prompt, null_prompt)
+                lyric_2, lyric_lens_2 = pad_and_stack_text(lyric, uncond_lyric)
+                uncond_vocal_t = (
+                    self.model.vocal_ref_encoder.null_token.to(device=device, dtype=vocal_vec.dtype)
+                    if uncond_vocal is None
+                    else uncond_vocal.to(device=device, dtype=vocal_vec.dtype)
+                )
+                vocal_2 = torch.cat((vocal_vec.to(device=device), uncond_vocal_t), dim=0)
+                if self.model.can_batch_cfg(prompt_lens_2, lyric_lens_2):
+                    source_2 = torch.stack((source, source), dim=0)
+                    chunk_mask_2 = torch.stack((chunk_mask, chunk_mask), dim=0)
+                    codes_2 = torch.stack((codes, codes), dim=0)
+                    use_batched_cfg = True
+            except Exception as err:
+                log.warning("Batched batch=2 CFG setup fell back to sequential ({}: {})", type(err).__name__, err)
+                use_batched_cfg = False
+
+        cfg_steps = 0
+        used_batched_cfg = False
+        batched_cfg_fallback = False
+
         def velocity(x0, eps, raw_t):
-            """State-pair callback, with the released overlap convention for continuation."""
+            """State-pair callback, with optional batched APG flow guidance and vocal persona steering."""
+            nonlocal use_batched_cfg, cfg_steps, used_batched_cfg, batched_cfg_fallback
             state = (1 - raw_t) * x0 + raw_t * eps
             if locked:
                 state[:locked] = (1 - raw_t) * reference[:locked] + raw_t * noise[:locked]
             value = torch.where(mask[:, None], state, source)
+            if use_apg and c_start <= raw_t <= c_end:
+                cfg_steps += 1
+                v_cond = None
+                v_uncond = None
+                if use_batched_cfg:
+                    try:
+                        value_2 = torch.stack((value, value), dim=0)
+                        time_2 = torch.tensor([raw_t, raw_t], device=device)
+                        v_both = self.forward(
+                            value_2,
+                            source_2,
+                            chunk_mask_2,
+                            codes_2,
+                            time_2,
+                            prompt_2,
+                            lyric_2,
+                            vocal_override=vocal_2,
+                            prompt_lens=prompt_lens_2,
+                            lyric_lens=lyric_lens_2,
+                        ).float()
+                        v_cond, v_uncond = v_both[0], v_both[1]
+                        used_batched_cfg = True
+                    except (torch.OutOfMemoryError, RuntimeError, ValueError) as err:
+                        log.warning(
+                            "Batched batch=2 CFG fell back to sequential ({}: {})",
+                            type(err).__name__,
+                            err,
+                        )
+                        use_batched_cfg = False
+                        batched_cfg_fallback = True
+                        v_cond = None
+                        v_uncond = None
+                        if is_gpu_type(device.type):
+                            gpu_empty_cache(device)
+                if v_cond is None:
+                    time = torch.tensor([raw_t], device=device)
+                    v_cond = self.forward(
+                        value, source, chunk_mask, codes, time, prompt, lyric, vocal_override=vocal_vec
+                    ).float()
+                    v_uncond = self.forward(
+                        value, source, chunk_mask, codes, time, null_prompt, uncond_lyric, vocal_override=uncond_vocal
+                    ).float()
+                diff = v_cond - v_uncond
+                buf = apg_buf[0]
+                m = diff if buf is None else (diff + apg_momentum * buf)
+                apg_buf[0] = m
+                dot = (m * v_cond).sum(dim=-1, keepdim=True)
+                denom = (v_cond * v_cond).sum(dim=-1, keepdim=True) + 1e-8
+                m_par = (dot / denom) * v_cond
+                m_orth = m - m_par
+                update = apg_eta * m_par + m_orth
+                u_norm = update.norm(dim=-1, keepdim=True)
+                update = update * torch.clamp(apg_norm / (u_norm + 1e-8), max=1.0)
+                return v_cond + (scale_val - 1.0) * update
             time = torch.tensor([raw_t], device=device)
-            return self.forward(value, source, chunk_mask, codes, time, prompt, lyric).float()
+            return self.forward(
+                value, source, chunk_mask, codes, time, prompt, lyric, vocal_override=vocal_vec
+            ).float()
 
         nfe = steps + int(sampler == "ab3")
         native_sampler = "euler" if sampler in ("euler16", "euler50") else sampler
@@ -357,6 +554,8 @@ class AceMusicFlashDiT:
             blend = torch.linspace(0, 1, redo, device=device)[:, None]
             result[locked : len(reference)] = torch.lerp(reference[locked:], result[locked : len(reference)], blend)
         self._sync()
+        if self.park_encoders or is_xpu_type(device.type):
+            gpu_empty_cache(device)
         return result, {
             "frames": frames,
             "model_frames": padded,
@@ -369,6 +568,12 @@ class AceMusicFlashDiT:
             "gdn_backend": self.gdn_backend,
             "conv_backend": self.conv_backend,
             "shift": shift,
-            "guidance": "none",
-            "cfg_scale": scale,
+            "guidance": "apg" if use_apg else "none",
+            "cfg_scale": scale_val,
+            "cfg_interval": [c_start, c_end],
+            "cfg_steps": cfg_steps,
+            "batched_cfg": used_batched_cfg,
+            "batched_cfg_fallback": batched_cfg_fallback,
+            "vocal_seed": vocal_seed,
+            "vocal_spread": float(vocal_spread or 0.0),
         }

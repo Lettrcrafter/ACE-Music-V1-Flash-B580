@@ -65,6 +65,18 @@ class StaticKVCache:
         self.max_seq = max_seq
         self.kv_heads = kv_heads
         self.head_dim = head_dim
+        self._splitk = None
+
+    def splitk_buffers(self, heads: int, splits: int):
+        """Fixed-address scratch buffers for graph-capturable Split-KV decode attention."""
+        if self._splitk is None or self._splitk[0].shape[0] != heads or self._splitk[0].shape[1] != splits:
+            dev = self.k.device
+            self._splitk = (
+                torch.empty((heads, splits, self.head_dim), dtype=torch.float32, device=dev),
+                torch.empty((heads, splits), dtype=torch.float32, device=dev),
+                torch.empty((heads, splits), dtype=torch.float32, device=dev),
+            )
+        return self._splitk
 
     def k_layer(self, slot):
         return self.k[slot]

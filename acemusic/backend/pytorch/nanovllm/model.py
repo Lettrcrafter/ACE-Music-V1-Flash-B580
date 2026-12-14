@@ -272,8 +272,8 @@ class LoopedQwen35(nn.Module):
         )
         self.sdpa_decode = decode_mode() == "sdpa"
 
-    def forward(self, input_ids, positions, *, decode, taps=None):
-        hidden = self.embed(input_ids)
+    def forward(self, input_ids, positions, *, decode, taps=None, inputs_embeds=None):
+        hidden = self.embed(input_ids) if inputs_embeds is None else inputs_embeds
         cos, sin = self.table(positions)
         cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)
         # The KV length advances exactly once per step: every full-attention visit of this
@@ -320,7 +320,7 @@ class LoopedQwen35(nn.Module):
         return self
 
 
-def load_looped(checkpoint, *, device, dtype, context=DEFAULT_CONTEXT, depth=None, flash=None):
+def load_looped(checkpoint, *, device, dtype, context=DEFAULT_CONTEXT, depth=None, flash=None, defer_device=False):
     """Load the released text tower into the looped backbone.
 
     Weights are read from the checkpoint's ``model.language_model.*`` prefix onto the meta
@@ -386,7 +386,8 @@ def load_looped(checkpoint, *, device, dtype, context=DEFAULT_CONTEXT, depth=Non
     if stray:
         raise ValueError(f"the checkpoint does not cover these parameters: {sorted(stray)[:4]}")
 
-    model.to(device)
+    if not defer_device:
+        model.to(device)
     model.eval()
     model.requires_grad_(False)
     return model, config, depth
