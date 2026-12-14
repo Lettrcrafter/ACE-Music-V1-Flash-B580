@@ -66,6 +66,13 @@ class ModelLoading(unittest.TestCase):
         self.assertEqual(events[1]["seconds"], 1.25)
         self.assertEqual(events[1]["path"], "/models/dit")
 
+    def test_same_events_reach_in_process_executor(self):
+        events = []
+        with report_model_loads(events.append, "pytorch"), model_load("DiT + decoder", "/models/step15"):
+            pass
+        self.assertEqual([event["status"] for event in events], ["loading", "loaded"])
+        self.assertEqual(events[-1]["backend"], "pytorch")
+
     def test_failure_is_reported_and_propagated(self):
         output = StringIO()
         with report_model_loads(output, "mlx"):

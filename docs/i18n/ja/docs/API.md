@@ -160,7 +160,7 @@ with urllib.request.urlopen(f"{ACE}/api/sessions/{song['id']}/flac") as audio:
 
 ### `POST /api/model/initialize`
 
-`{"weight_bits": 4}` のように指定して、言語モデルを 4、8、16 ビットのいずれかで再読み込みします。MLX バックエンドで、生成中やキュー待ちの曲がない場合に使えます。レスポンスはステータス 202 で、ボディは `/api/info` と同じです。`readiness` が再び `ready` になるまで `/api/info` を取得してください。
+`{"weight_bits": 4}` のように指定して、言語モデルを 4、8、16 ビットのいずれかで再読み込みします。MLX バックエンドで、生成中やキュー待ちの曲がない場合に使えます。レスポンスはステータス 202 で、ボディは `/api/info` と同じです。`readiness` が再び `ready` になるまで `/api/info` を取得してください。読み込まれた精度は設定ファイルに `mlx_bits` として保存され、次回の起動でも `--bits` を指定しない限り同じ精度で読み込まれます。
 
 ### `POST /api/shutdown`
 
@@ -212,7 +212,7 @@ curl -s -X POST $ACE/api/sessions -d '{
 | `music` | ブール値 | `false` にすると、楽譜のみを生成し、オーディオは生成しません。 |
 | `score` | テキスト | 新たに楽譜を生成する代わりに、生成の基にする ABC 楽譜を指定します。そのテンポ、調、拍子が計画に反映されます。 |
 | `bpm`, `keyscale`, `timesignature` | 数値、テキスト、数値 | 計画のテンポ、調（`"B♭ major"`）、1 小節あたりの拍数を上書きします。 |
-| `streaming` | ブール値 | `false` にすると、最後に一度だけオーディオをレンダリングします。デフォルトは `true` です。 |
+| `streaming` | ブール値 | Flash の既定は `true` です。ACE-Step 1.5 では `true` でストリーミングを有効にできます。YuE2 と ACE-Step 1.0 は一括生成のみです。 |
 | `batch` | 整数 | 生成を開始する曲数です。シードは `seed`、`seed + 1`、…となります。 |
 | `concurrency` | 1〜4 | キュー待ちの新しい曲を同時に生成できる数です。デフォルトは 1 です。 |
 | `workspace` | テキスト | 曲の保存先となる、ライブラリのワークスペースの ID です。 |
@@ -239,6 +239,8 @@ curl -s -X POST $ACE/api/sessions -d '{
 ## 曲の進行を追う
 
 ### `GET /api/sessions/{id}/events?since=N`
+
+最新の `progress` を取得するには `&progress=1` を追加します。計測値がない場合と完了後は `null` です。`stage` は `first_window`（最初の区間の音楽トークン）、`music`（曲全体の音楽トークン）、`dit`（今回の拡散ステップ）のいずれかです。`current` を `total` で割ると現在の段階の進捗になります。YuE2 の自動長では曲全体の長さが決まるまで `total` は `null` です。進捗はイベント番号に影響しません。
 
 番号 N より後のイベントを一度に最大 256 件と、曲のステータスを返します。
 
@@ -382,6 +384,7 @@ curl -s "$ACE/api/sessions?q=jazz&sort=newest&offset=0"
 
 | パラメーター | 意味 |
 | --- | --- |
+| `source` | `source=1` を付けると各行に `source` が追加されます。アップロードした音声ではファイル名を含まない `{"upload": true}`、生成曲では `model` と記録済みの `step_lm`、`step_dit`、`step_vae` が返ります。 |
 | `q` | 検索するテキストです。 |
 | `offset` | スキップする曲数です。`more` が `true` の間は、20 ずつ増やします。 |
 | `sort` | `newest`（デフォルト）、`oldest`、`liked` です。 |
@@ -455,11 +458,17 @@ curl -s -X POST $ACE/api/library/upload -H 'X-Filename: original.flac' --data-bi
 
 <a id="get-apisettings-and-post-apisettings"></a>
 
+### `GET /api/models/installed`
+
+使用中のモデルフォルダーをローカルで確認します。`flash`、`step10`、`yue2` は利用の可否を示し、`step15` はインストール済みの `[LM, DiT, VAE]` の組み合わせを返します。
+
 ### `GET /api/settings` と `POST /api/settings`
 
 `GET` は、使用中のフォルダーを `{"models": DIR, "audio": DIR}` で返します。
 
-`POST` に `{"models": DIR, "audio": DIR}` を送ると、フォルダーの設定を保存し、そのフォルダーを使ってサービスを再起動します。レスポンスはステータス 202 で、`{"restarting": true}` を返します。モデルフォルダーには `lm`、`dit`、`decoder` が必要です。曲を生成中の場合、このリクエストは拒否されます。
+`POST` に `{"models": DIR, "audio": DIR}` を送ると、フォルダーの設定を保存し、そのフォルダーを使ってサービスを再起動します。レスポンスはステータス 202 で、`{"restarting": true}` を返します。サービスは選択したモデルに必要なファイルを確認します。曲を生成中の場合、このリクエストは拒否されます。
+
+切り替えるときは現在のフォルダーと保存済みの設定を維持し、`launch.model` に `flash`、`yue2`、`ace-step-1.5`、`ace-step-1.0` のいずれかを指定します。1.5 ではインストール済みの組み合わせを順に `step_lm`、`step_dit`、`step_vae` に指定します。
 
 同じリクエストにオプションの `launch` オブジェクトを含めると、モデルの実行方法も保存できます。GPU に合わせて選ばれる設定を使う場合は `{"mode": "auto"}` を指定します。手動で設定する場合は `{"mode": "manual", …}` に `precision`、`staged`、`low_vram`、`split_vocab`、`decoder_half` の任意の項目を指定します。
 

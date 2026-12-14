@@ -301,6 +301,17 @@ def gpu_graph_context(device, graph, stream=None):
     return torch.cuda.graph(graph, stream=stream) if stream is not None else torch.cuda.graph(graph)
 
 
+def gpu_api(kind: str):
+    """The ``torch`` module that drives a GPU of this ``torch.device.type``.
+
+    Intel GPUs (``"xpu"``) have their own ``torch.xpu``. The types in :data:`GPU_DEVICE_TYPES`
+    go through ``torch.cuda``, which ``torchada`` redirects to the device on MUSA.
+    """
+    import torch
+
+    return torch.xpu if kind == "xpu" else torch.cuda
+
+
 def enable_gpu_compatibility() -> bool:
     """Load the MUSA compatibility layer when it is installed, before ``import torch``.
 

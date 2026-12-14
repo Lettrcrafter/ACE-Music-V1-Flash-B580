@@ -16,7 +16,7 @@ from torch import nn
 from transformers import AutoTokenizer
 
 from ...lm.conditions import Condition, format_condition
-from ...host.accelerator import gpu_empty_cache, gpu_synchronize, is_gpu_type, is_xpu_type
+from ...host.accelerator import gpu_api, gpu_empty_cache, gpu_synchronize, is_gpu_type, is_xpu_type
 from ...host.logging_setup import get_logger
 from ...timeline import WINDOW_FRAMES
 from . import compiled
@@ -24,6 +24,7 @@ from . import encoder_quant
 from .compiled import Compiled
 from .dit_model import FlowText2Music, pad_and_stack_text
 from .dit_noise import seeded_noise
+from ...solver import DEFAULT_SAMPLER, evaluations
 from .dit_sampling import flow_sample
 from .dit_tower import Tower, kernel_name, load_kernels
 from .residency import Resident
@@ -46,10 +47,15 @@ def map_tensors(path):
     file mapping, and reading such a slice of a file above 4 GiB is an access
     violation (torch 2.14, safetensors 0.8). A read-only NumPy mapping has no
     such limit and does not charge the whole file to the commit limit.
+
+    Each tensor has a mapping of its own, so freeing a tensor (once it has been
+    copied to the GPU, say) unmaps its pages. With one mapping for the whole file,
+    any tensor still alive (the host-side embedding tables) kept every page read
+    during loading in the process's working set.
     """
-    data = np.memmap(path, dtype=np.uint8, mode="r")
-    length = int.from_bytes(data[:8].tobytes(), "little")
-    header = json.loads(data[8 : 8 + length].tobytes())
+    with open(path, "rb") as file:
+        length = int.from_bytes(file.read(8), "little")
+        header = json.loads(file.read(length))
     header.pop("__metadata__", None)
     dtypes = {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32, "I64": torch.int64}
     tensors = {}
@@ -57,8 +63,47 @@ def map_tensors(path):
         warnings.simplefilter("ignore", UserWarning)  # the mapping is read-only by design
         for name, entry in header.items():
             begin, end = (8 + length + offset for offset in entry["data_offsets"])
-            tensors[name] = torch.from_numpy(data[begin:end]).view(dtypes[entry["dtype"]]).reshape(entry["shape"])
+            dtype = dtypes[entry["dtype"]]
+            if end == begin:
+                # A zero-length mapping would map the whole file on Windows.
+                tensors[name] = torch.empty(entry["shape"], dtype=dtype)
+                continue
+            data = np.memmap(path, dtype=np.uint8, mode="r", offset=begin, shape=(end - begin,))
+            tensors[name] = torch.from_numpy(data).view(dtype).reshape(entry["shape"])
     return tensors
+
+
+def shared_memory(device):
+    """Whether the GPU's memory is system RAM (an integrated Intel GPU).
+
+    There a host copy of a weight is a second copy in the same RAM, not a saving: nothing
+    is parked in host memory, and the text encoders, which run once per song, wait in
+    their read-only file mapping between songs.
+    """
+    device = torch.device(device)
+    if device.type != "xpu":
+        return False
+    return bool(getattr(torch.xpu.get_device_properties(device), "is_integrated_gpu", False))
+
+
+def release_pages(tensors):
+    """Windows: take the pages of file-mapped host tensors out of this process's working set.
+
+    They stay in the system file cache, which Windows counts as cached rather than in use
+    and hands to whoever needs it; the next read finds them there or on disk. VirtualUnlock
+    on pages that were never locked does exactly this (and reports ERROR_NOT_LOCKED).
+    Only for tensors backed by a file mapping: private pages would go to the page file.
+    """
+    if os.name != "nt":
+        return
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.VirtualUnlock.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    kernel32.VirtualUnlock.restype = ctypes.c_int
+    for tensor in tensors:
+        if tensor.device.type == "cpu" and tensor.numel():
+            kernel32.VirtualUnlock(tensor.data_ptr(), tensor.numel() * tensor.element_size())
 
 
 class AceMusicFlashDiT:
@@ -78,11 +123,13 @@ class AceMusicFlashDiT:
         # ACEMUSIC_PARK_ENCODERS=1 (default enabled on Intel XPU): parks only the two
         # text encoders on host RAM while keeping the DiT backbone and audio decoder
         # resident in VRAM, avoiding per-window PCIe swaps under the 12 GB WDDM ceiling.
-        self.low_vram = is_gpu_type(self.device.type) and os.environ.get("ACEMUSIC_LOW_VRAM") == "1"
+        # An integrated GPU always parks the encoders in their file mapping (shared_memory).
+        self.shared = shared_memory(self.device)
+        gpu = is_gpu_type(self.device.type) or self.device.type == "xpu"
+        self.low_vram = self.shared or (gpu and os.environ.get("ACEMUSIC_LOW_VRAM") == "1")
         park_env = os.environ.get("ACEMUSIC_PARK_ENCODERS")
         self.park_encoders = self.low_vram or (
-            is_gpu_type(self.device.type)
-            and (park_env == "1" if park_env is not None else is_xpu_type(self.device.type))
+            gpu and (park_env == "1" if park_env is not None else is_xpu_type(self.device.type))
         )
         kernels = load_kernels(self.device)
         self.gdn_backend = kernel_name(kernels[1])
@@ -191,6 +238,9 @@ class AceMusicFlashDiT:
                 "acemusic.backend.pytorch.nanovllm.quant", fromlist=["_PackedLinear"]
             )._PackedLinear.clear_scratch(self.device)
             gpu_empty_cache(self.device)
+            if self.shared:
+                hosts = [host for _, _, host, _ in resident.slots] if resident is not None else []
+                release_pages(hosts + [self.encoders[name][0].weight])
 
     def prefetch_condition(self):
         """Start paging the parked encoder towers in from their file mapping (low-VRAM mode).
@@ -275,8 +325,9 @@ class AceMusicFlashDiT:
             for text in texts
         )
         home = None
-        if self.low_vram and any_miss:
-            # An encoder takes the room of the DiT while it runs, then gives it back.
+        if self.low_vram and not self.shared and any_miss:
+            # An encoder takes the room of the DiT while it runs, then gives it back. Not on an
+            # integrated GPU, where the DiT's host copy would be a second copy in the same RAM.
             home = next(self.model.parameters()).device
             self.model.to("cpu")
         # ACEMUSIC_PROFILE_CONDITION=1 synchronizes between phases to time them.
@@ -370,9 +421,9 @@ class AceMusicFlashDiT:
         *,
         seed=None,
         redo=0,
-        steps=15,
+        steps=16,
         scale=1.0,
-        sampler="ab3",
+        sampler=DEFAULT_SAMPLER,
         full_context=False,
         noise=None,
         vocal_seed=None,
@@ -452,6 +503,7 @@ class AceMusicFlashDiT:
         mask = torch.arange(padded, device=device) < frames
         chunk_mask = mask.long()
         locked = len(reference) - redo
+        window = self.model.prepare_window(source, chunk_mask, codes, prompt, lyric, vocal_override=vocal_vec)
 
         use_batched_cfg = False
         prompt_2 = lyric_2 = vocal_2 = source_2 = chunk_mask_2 = codes_2 = None
@@ -542,10 +594,10 @@ class AceMusicFlashDiT:
                 return v_cond + (scale_val - 1.0) * update
             time = torch.tensor([raw_t], device=device)
             return self.forward(
-                value, source, chunk_mask, codes, time, prompt, lyric, vocal_override=vocal_vec
+                value, source, chunk_mask, codes, time, prompt, lyric, vocal_override=vocal_vec, prepared=window
             ).float()
 
-        nfe = steps + int(sampler == "ab3")
+        nfe = evaluations(sampler, steps)
         native_sampler = "euler" if sampler in ("euler16", "euler50") else sampler
         shift = self.settings["shift"]
         result = flow_sample(native_sampler, velocity, initial, nfe, shift)[:frames]

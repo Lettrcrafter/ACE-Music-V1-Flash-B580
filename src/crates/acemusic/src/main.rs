@@ -32,11 +32,89 @@ pub fn interrupted() -> bool {
     INTERRUPTED.load(Ordering::Relaxed)
 }
 
+fn model_directory(
+    options: &clap::ArgMatches,
+    saved: &serde_json::Value,
+) -> anyhow::Result<std::path::PathBuf> {
+    let root = options
+        .get_one::<String>("models")
+        .map(std::path::PathBuf::from)
+        .or_else(|| saved["models"].as_str().map(std::path::PathBuf::from))
+        .unwrap_or_else(acemusic::fetch::default_directory);
+    let root = if root.is_absolute() {
+        root
+    } else {
+        std::env::current_dir()?.join(root)
+    };
+    Ok(root)
+}
+
+/// The ACE-Step inventory is pinned. Planning and a fully cached installation
+/// need no connection to either hub and never request Flash's model list.
+fn download_optional(
+    options: &clap::ArgMatches,
+    mut extra: acemusic::addons::Addons,
+) -> anyhow::Result<i32> {
+    let root = model_directory(options, &acemusic::settings::read())?;
+    extra.sheetsage2 = options.get_flag("sheetsage2");
+    let dry = options.get_flag("dry-run");
+    let mut folders = Vec::new();
+    let (bytes, remaining) = if dry {
+        extra.offer(&root, &mut folders)
+    } else {
+        // The downloader verifies every file itself. Avoid a second hash pass.
+        folders = extra.directories();
+        (extra.bytes(), 0)
+    };
+    let json = options.get_flag("json");
+    let quiet = options.get_flag("quiet") || json;
+    if !quiet {
+        eprintln!(
+            "{} · {:.2} GiB",
+            folders.join(", "),
+            bytes as f64 / 1073741824.
+        );
+        if dry {
+            eprintln!("{:.2} GiB remaining", remaining as f64 / 1073741824.);
+        }
+    }
+    if !dry {
+        let mut last = String::new();
+        extra.download(&root, None, &INTERRUPTED, &mut |state| {
+            if !quiet && last != state.file {
+                eprintln!("{}", state.file);
+                last.clone_from(&state.file);
+            }
+        })?;
+    }
+    if json {
+        let mut report = serde_json::json!({
+            "models": root, "source":"huggingface", "model": "yue2",
+            "folders":folders, "bytes":bytes, "remaining_bytes":if dry {remaining} else {0}, "downloaded": !dry,
+        });
+        if extra.step10 {
+            report["model"] = acemusic::addons::STEP10_MODEL.into();
+        }
+        if let Some(step) = extra.step {
+            report["model"] = acemusic::addons::STEP_MODEL.into();
+            report["step_lm"] = step.lm.into();
+            report["step_dit"] = serde_json::json!(step.dits());
+            report["step_vae"] = step.vae.into();
+        }
+        println!("{report}");
+    }
+    Ok(0)
+}
+
 /// `acemusic download`: the folders this computer's configuration loads, from Hugging
 /// Face or ModelScope, into the models folder, which is then saved as the one to use.
 fn download(options: &clap::ArgMatches, python: Option<&std::path::Path>) -> anyhow::Result<i32> {
     use acemusic::fetch::{self, Hub, Source};
     use acemusic::plan::{Precision, Runtime};
+    let selection = args::model_selection(options, &serde_json::Value::Null)?;
+    if selection.any() {
+        return download_optional(options, selection);
+    }
     let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
     let json = options.get_flag("json");
     let quiet = options.get_flag("quiet") || json;
@@ -55,16 +133,7 @@ fn download(options: &clap::ArgMatches, python: Option<&std::path::Path>) -> any
         .and_then(Precision::parse)
         .or(plan.as_ref().map(|plan| plan.precision))
         .unwrap_or(Precision::Bf16);
-    let root = options
-        .get_one::<String>("models")
-        .map(std::path::PathBuf::from)
-        .or_else(|| saved["models"].as_str().map(std::path::PathBuf::from))
-        .unwrap_or_else(fetch::default_directory);
-    let root = if root.is_absolute() {
-        root
-    } else {
-        std::env::current_dir()?.join(root)
-    };
+    let root = model_directory(options, &saved)?;
     let preparing = python.is_some();
     // Concurrent setup processes must not share a partial download or conversion.
     let _setup_lock = if preparing {
@@ -173,9 +242,14 @@ fn download(options: &clap::ArgMatches, python: Option<&std::path::Path>) -> any
     } else {
         fetch::include_installed(&mut folders, &remote, &root);
     }
+    let extra = acemusic::addons::Addons {
+        sheetsage2: !preparing && options.get_flag("sheetsage2"),
+        ..Default::default()
+    };
     let files = fetch::select(&remote, &folders);
-    let total: u64 = files.iter().map(|file| file.size).sum();
-    let needed = fetch::remaining(&root, &files);
+    let (extra_total, extra_remaining) = extra.offer(&root, &mut folders);
+    let total: u64 = files.iter().map(|file| file.size).sum::<u64>() + extra_total;
+    let needed = fetch::remaining(&root, &files) + extra_remaining;
     if !quiet {
         eprintln!("Source   {} ({})", hub.endpoint, hub.repository);
         eprintln!("Folder   {}", root.display());
@@ -201,7 +275,7 @@ fn download(options: &clap::ArgMatches, python: Option<&std::path::Path>) -> any
     let mut shown = std::time::Instant::now() - std::time::Duration::from_secs(1);
     // The rate over the last few seconds, from (time, bytes) a few lines back.
     let mut marks = std::collections::VecDeque::from([(std::time::Instant::now(), needed)]);
-    let result = fetch::download(&hub, &files, &root, &INTERRUPTED, &mut |state| {
+    let mut progress = |state: &fetch::Progress| {
         if quiet || shown.elapsed() < std::time::Duration::from_millis(500) {
             return;
         }
@@ -229,7 +303,9 @@ fn download(options: &clap::ArgMatches, python: Option<&std::path::Path>) -> any
             },
             state.file
         );
-    });
+    };
+    let result = fetch::download(&hub, &files, &root, &INTERRUPTED, &mut progress)
+        .and_then(|()| extra.download(&root, None, &INTERRUPTED, &mut progress));
     if !quiet {
         eprintln!();
     }
@@ -358,19 +434,106 @@ fn run() -> anyhow::Result<i32> {
         return Ok(0);
     };
     if name == "setup" {
-        let python = acemusic::runtime::ensure(|line| {
-            if !options.get_flag("quiet") {
+        let selection = args::model_selection(options, &serde_json::Value::Null)?;
+        let extra = acemusic::addons::Addons {
+            sheetsage2: options.get_flag("sheetsage2"),
+            ..selection
+        };
+        if selection.any() && options.get_flag("with-drafter") {
+            anyhow::bail!("A drafter requires Flash");
+        }
+        if extra.any() || options.get_flag("with-drafter") {
+            ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::Relaxed))?;
+        }
+        let quiet = options.get_flag("quiet");
+        let progress = |line: &str| {
+            if !quiet {
                 eprintln!("{line}");
             }
-        })?;
-        if options.get_flag("with-drafter") {
-            ctrlc::set_handler(|| INTERRUPTED.store(true, Ordering::Relaxed))?;
-            return download(options, Some(&python));
+        };
+        let mut report = serde_json::json!({"ready":true});
+        if extra.any() {
+            let saved = acemusic::settings::read();
+            let root = model_directory(options, &saved)?;
+            let mut last = String::new();
+            extra.setup(
+                &root,
+                None,
+                &INTERRUPTED,
+                &mut |state| {
+                    if !quiet && last != state.file {
+                        eprintln!("{}", state.file);
+                        last.clone_from(&state.file);
+                    }
+                },
+                progress,
+            )?;
+            let mut values = serde_json::json!({});
+            if extra.sheetsage2 {
+                values["sheetsage2"] = serde_json::json!(root.join("sheetsage2"));
+            }
+            if selection.any() {
+                let mut recipe = serde_json::json!({"model":"yue2"});
+                if selection.step10 {
+                    recipe["model"] = acemusic::addons::STEP10_MODEL.into();
+                }
+                if let Some(step) = selection.step {
+                    recipe["model"] = acemusic::addons::STEP_MODEL.into();
+                    recipe["step_lm"] = step.lm.into();
+                    recipe["step_dit"] = step.dits()[0].into();
+                    recipe["step_vae"] = step.vae.into();
+                    report["step_lm"] = step.lm.into();
+                    report["step_dit"] = serde_json::json!(step.dits());
+                    report["step_vae"] = step.vae.into();
+                }
+                report["model"] = recipe["model"].clone();
+                // Default a fresh, standalone installation to its only family.
+                if saved["models"].is_null() {
+                    values["models"] = serde_json::json!(&root);
+                    let installed = acemusic::models::inspect(&root, None);
+                    if installed.precisions.is_empty() && installed.mlx.is_empty() {
+                        let mut launch = saved
+                            .get("launch")
+                            .cloned()
+                            .unwrap_or_else(|| serde_json::json!({}));
+                        launch
+                            .as_object_mut()
+                            .ok_or_else(|| anyhow::anyhow!("Invalid saved launch settings"))?
+                            .extend(recipe.as_object().unwrap().clone());
+                        values["launch"] = acemusic::settings::checked_launch(&launch)?;
+                    }
+                }
+            }
+            if values != serde_json::json!({}) {
+                acemusic::settings::merge(&values)?;
+            }
+            report["models"] = serde_json::json!(root);
+            report["yue2"] = extra.yue2.into();
+            report["sheetsage2"] = extra.sheetsage2.into();
+        }
+        let python = if selection.step10 {
+            acemusic::runtime::Profile::Step10.preferred().python()
+        } else if selection.step.is_some() {
+            acemusic::runtime::Profile::Step15.preferred().python()
+        } else if selection.yue2 {
+            acemusic::runtime::Profile::Yue2.preferred().python()
+        } else if extra.sheetsage2 && !options.get_flag("with-drafter") {
+            Some(acemusic::runtime::Profile::Flash.prepare(progress)?)
+        } else {
+            Some(acemusic::runtime::ensure(progress)?)
+        };
+        if let Some(python) = python {
+            if options.get_flag("with-drafter") {
+                return download(options, Some(&python));
+            }
+            report["python"] = serde_json::json!(python);
         }
         if options.get_flag("json") {
-            println!("{}", serde_json::json!({"python": python, "ready": true}));
-        } else {
-            println!("Python: {}", python.display());
+            println!("{report}");
+        } else if extra.any() {
+            progress("Selected components are ready.");
+        } else if let Some(path) = report["python"].as_str() {
+            println!("Python: {path}");
         }
         return Ok(0);
     }
@@ -509,10 +672,6 @@ The service applies this by itself. Flags of `acemusic service start` (--staged,
         return download(options, None);
     }
     if name == "serve" {
-        // Preserve explicit/legacy Python installations before automatic setup.
-        if options.get_one::<u16>("upstream-port").is_none() {
-            acemusic::runtime::prepare_for_launch(|line| eprintln!("{line}"))?;
-        }
         // Pass the validated original arguments through without losing paths or flag spellings.
         return daemon::serve(options);
     }

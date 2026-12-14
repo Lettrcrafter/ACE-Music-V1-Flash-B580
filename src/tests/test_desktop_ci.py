@@ -14,9 +14,18 @@ class DesktopCI(unittest.TestCase):
     def test_docs_and_launcher(self):
         self.assertEqual(pull_request("README.md", "docs/site/index.html"), {})
         self.assertEqual(pull_request("src/desktop/launcher/strings.js"), {"linux": {"check-desktop"}})
+        self.assertEqual(pull_request("src/tests/web/launch.test.cjs"), {"linux": {"check-desktop"}})
 
     def test_embedded_inputs_check_both_native_consumers(self):
-        for path in ("src/web/app.js", "pyproject.toml", "skills/acemusic/references/cli.md"):
+        for path in (
+            "src/web/app.js",
+            "src/desktop/launcher/locale.js",
+            "src/desktop/launcher/model-picker.css",
+            "src/desktop/launcher/ace-step.png",
+            "src/desktop/launcher/yue-mark.svg",
+            "pyproject.toml",
+            "skills/acemusic/references/cli.md",
+        ):
             with self.subTest(path=path):
                 tasks = pull_request(path)
                 self.assertEqual(set(tasks), {"linux", "macos", "windows"})

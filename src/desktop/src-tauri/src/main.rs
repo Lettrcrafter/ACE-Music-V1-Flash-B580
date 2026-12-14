@@ -139,7 +139,40 @@ fn build_menus(app: &AppHandle, labels: &HashMap<String, String>) -> tauri::Resu
     Ok(())
 }
 
+/// Carry only known selections to Setup. The user still reviews the plan and starts the download.
+fn setup_target(url: &tauri::Url) -> String {
+    let choices: HashMap<_, _> = url.query_pairs().into_owned().collect();
+    if let (Some(lm), Some(dit)) = (choices.get("step_lm"), choices.get("step_dit"))
+        && acemusic::addons::Step15::new(lm, &[dit]).is_ok()
+    {
+        let vae = choices
+            .get("step_vae")
+            .map(String::as_str)
+            .filter(|name| acemusic::addons::STEP_VAES.contains(name))
+            .unwrap_or(acemusic::addons::DEFAULT_VAE);
+        return format!("?step_lm={lm}&step_dit={dit}&step_vae={vae}#models");
+    }
+    if let Some(model) = choices.get("add")
+        && matches!(model.as_str(), "flash" | "yue2" | "step10" | "sheet")
+    {
+        return format!("?add={model}#models");
+    }
+    "#models".into()
+}
+
 /// Bring the window back, from the tray or a second launch.
+fn open_launcher(app: &AppHandle, fragment: &str) {
+    if let Some(window) = app.get_webview_window("main") {
+        let origin = if cfg!(windows) {
+            "http://tauri.localhost"
+        } else {
+            "tauri://localhost"
+        };
+        let url = format!("{origin}/index.html{fragment}");
+        let _ = window.navigate(url.parse().expect("static launcher URL"));
+    }
+}
+
 fn show_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
@@ -275,9 +308,11 @@ fn apply_setup(
     state: tauri::State<'_, Arc<Launcher>>,
     models: Option<String>,
     launch: serde_json::Value,
+    sheetsage2: bool,
 ) -> Result<(), String> {
     require_launcher(&window)?;
-    launch::save_setup(models.as_deref(), &launch).map_err(|error| format!("{error:#}"))?;
+    launch::save_setup(models.as_deref(), &launch, sheetsage2)
+        .map_err(|error| format!("{error:#}"))?;
     state.restart();
     Ok(())
 }
@@ -374,6 +409,7 @@ fn main() {
             let downloads = app.handle().clone();
             let download_origin = origin.clone();
             let links = app.handle().clone();
+            let setup = app.handle().clone();
             let updates = app.handle().clone();
             WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title("ACE Music")
@@ -384,6 +420,14 @@ fn main() {
                 // The shell does not use native file drops.
                 .disable_drag_drop_handler()
                 .on_navigation(move |url| {
+                    // The HTTP page can navigate back to setup. Only the bundled
+                    // launcher may call native download or installation commands.
+                    if url.origin() == origin && url.path() == "/__desktop/setup" {
+                        let app = setup.clone();
+                        let target = setup_target(url);
+                        let _ = setup.run_on_main_thread(move || open_launcher(&app, &target));
+                        return false;
+                    }
                     // "Check now" in the music page's settings: the client checks, the page
                     // stays where it is.
                     if url.origin() == origin && url.path() == update::PAGE_REQUEST {
@@ -444,18 +488,7 @@ fn main() {
             }
             // "#setup" opens the setup steps even when setup was completed before.
             id @ ("reconnect" | "setup") => {
-                if let Some(window) = app.get_webview_window("main") {
-                    let url = format!(
-                        "{}/index.html{}",
-                        if cfg!(windows) {
-                            "http://tauri.localhost"
-                        } else {
-                            "tauri://localhost"
-                        },
-                        if id == "setup" { "#setup" } else { "" }
-                    );
-                    let _ = window.navigate(url.parse().expect("static launcher URL"));
-                }
+                open_launcher(app, if id == "setup" { "#setup" } else { "" });
             }
             "show" => show_window(app),
             "check-updates" | "tray-check-updates" => {

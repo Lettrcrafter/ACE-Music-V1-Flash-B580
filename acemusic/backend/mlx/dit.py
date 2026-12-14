@@ -15,7 +15,7 @@ from mlx_lm.models import gated_delta
 from mlx_lm.models.qwen3_5 import DecoderLayer, TextModelArgs
 
 from ...dit_refiner import MISSING_REFINER
-from ...solver import ab3
+from ...solver import DEFAULT_SAMPLER, ab3, evaluations, midpoint
 from ...timeline import WINDOW_FRAMES
 
 
@@ -121,7 +121,7 @@ def _apply_refiner(output, query, constants, audio_start, mask):
 
 
 class Tower:
-    def __init__(self, config, weights, *, norm, bidirectional, bits=16):
+    def __init__(self, config, weights, *, norm, bidirectional, bits=16, compile_forward=True):
         self.refiner_constants = _refiner_constants(weights, config, bidirectional=bidirectional)
         args = TextModelArgs.from_dict({"model_type": "qwen3_5", **config})
         self.layers = [DecoderLayer(args, i) for i in range(args.num_hidden_layers)]
@@ -153,7 +153,7 @@ class Tower:
         # constants; left lazy, every new input shape (each song's text length) would
         # evaluate and keep its own copy of the whole tower.
         mx.eval([layer.parameters() for layer in self.layers])
-        self.compiled = mx.compile(self.forward)
+        self.compiled = mx.compile(self.forward) if compile_forward else None
 
     def forward(self, x, attention=None, reverse=None, audio_start=None):
         # Keep the default dispatch for short prefixes, including the text encoders.
@@ -208,7 +208,10 @@ class AceMusicFlashDiT:
             raise ValueError(f"ACEMUSIC_WEIGHT_BITS must be 4, 8, or 16 (got {precision!r})")
         text_bits = int(precision)
         self.text_encoder_bits = text_bits
+        self.assets = assets
+        self.on_demand_encoders = os.environ.get("ACEMUSIC_MLX_ON_DEMAND_ENCODERS", "1") != "0"
         config = json.loads((assets / "config.json").read_text())
+        self.text_tower_config = config["text_tower"]
         self.settings = config["sampler"]
         self.weights = mx.load(str(assets / "weights.safetensors"))
 
@@ -218,62 +221,118 @@ class AceMusicFlashDiT:
                 key.removeprefix(prefix): self.weights.pop(key) for key in tuple(self.weights) if key.startswith(prefix)
             }
 
-        self.prompt = Tower(
-            config["text_tower"],
-            tower("prompt_encoder.transformer."),
-            norm=self.weights["prompt_encoder.norm.weight"],
-            bidirectional=False,
-            bits=text_bits,
-        )
-        self.lyric = Tower(
-            config["text_tower"],
-            tower("lyrics_encoder.transformer."),
-            norm=self.weights["lyrics_encoder.norm.weight"],
-            bidirectional=False,
-            bits=text_bits,
-        )
+        if self.on_demand_encoders:
+            # Drop lazy handles to the two 24-layer text encoders (~2.8 GiB BF16) so they are
+            # never materialized at startup; each loads on demand and releases right after encoding.
+            for prefix in ("prompt_encoder.", "lyrics_encoder."):
+                for key in tuple(self.weights):
+                    if key.startswith(prefix):
+                        self.weights.pop(key)
+            self.prompt = self.lyric = None
+            self.embed = None
+        else:
+            self.prompt = Tower(
+                config["text_tower"],
+                tower("prompt_encoder.transformer."),
+                norm=self.weights.pop("prompt_encoder.norm.weight"),
+                bidirectional=False,
+                bits=text_bits,
+            )
+            self.lyric = Tower(
+                config["text_tower"],
+                tower("lyrics_encoder.transformer."),
+                norm=self.weights.pop("lyrics_encoder.norm.weight"),
+                bidirectional=False,
+                bits=text_bits,
+            )
         self.backbone = Tower(
             config["tower"],
             tower("model.transformer."),
-            norm=self.weights["model.final_norm.weight"],
+            norm=self.weights.pop("model.final_norm.weight"),
             bidirectional=True,
         )
-        self.embed = {}
-        for name, prefix in (("prompt", "prompt_encoder"), ("lyric", "lyrics_encoder")):
-            # Release the original table after packing. Lookup unpacks only the selected rows.
-            weight = self.weights.pop(f"{prefix}.embed_tokens.weight")
-            embedding = nn.Embedding(*weight.shape)
-            embedding.weight = weight
-            if text_bits != 16:
-                embedding = embedding.to_quantized(group_size=64, bits=text_bits)
-            self.embed[name] = embedding
-            mx.eval(self.embed[name].parameters())
+        if not self.on_demand_encoders:
+            self.embed = {}
+            for name, prefix in (("prompt", "prompt_encoder"), ("lyric", "lyrics_encoder")):
+                # Release the original table after packing. Lookup unpacks only the selected rows.
+                weight = self.weights.pop(f"{prefix}.embed_tokens.weight")
+                embedding = nn.Embedding(*weight.shape)
+                embedding.weight = weight
+                if text_bits != 16:
+                    embedding = embedding.to_quantized(group_size=64, bits=text_bits)
+                self.embed[name] = embedding
+                mx.eval(self.embed[name].parameters())
         self.tokenizer = AutoTokenizer.from_pretrained(assets / "tokenizer", local_files_only=True)
-        self.text_cache = {name: OrderedDict() for name in self.embed}
+        self.text_cache = {"prompt": OrderedDict(), "lyric": OrderedDict()}
         # Audio frames per DiT token; the projections hold one slice per frame of a patch.
         pin = self.weights["model.proj_in.weight"]
         self.patch = pin.shape[-1]
         self.input_weight = mx.concatenate([pin[..., i] for i in range(self.patch)], axis=1)
         # Load the remaining weights once (lazy constants are re-evaluated per compiled shape).
         mx.eval(self.weights, self.input_weight)
+        mx.clear_cache()
         self.forward = mx.compile(self._forward)
 
     def _linear(self, x, name):
         return mx.addmm(self.weights[f"model.{name}.bias"], x, self.weights[f"model.{name}.weight"].T)
+
+    def _encode_on_demand(self, prefix, ids):
+        """Load one text encoder from safetensors, encode token ids, and release its weights."""
+        raw = mx.load(str(self.assets / "weights.safetensors"))
+        token_ids = mx.array(ids)
+        emb_weight = raw.pop(f"{prefix}.embed_tokens.weight")
+        if self.text_encoder_bits != 16:
+            embedding = nn.Embedding(*emb_weight.shape)
+            embedding.weight = emb_weight
+            embedding = embedding.to_quantized(group_size=64, bits=self.text_encoder_bits)
+            hidden = embedding(token_ids)[None]
+            mx.eval(hidden)
+            del embedding
+        else:
+            hidden = emb_weight[token_ids][None]
+            mx.eval(hidden)
+        del emb_weight
+        mx.clear_cache()
+
+        tprefix = f"{prefix}.transformer."
+        tower_weights = {key.removeprefix(tprefix): raw.pop(key) for key in tuple(raw) if key.startswith(tprefix)}
+        norm = raw.pop(f"{prefix}.norm.weight")
+        del raw
+        tower = Tower(
+            self.text_tower_config,
+            tower_weights,
+            norm=norm,
+            bidirectional=False,
+            bits=self.text_encoder_bits,
+            compile_forward=False,
+        )
+        del tower_weights
+        value = tower.forward(hidden, "causal")[0]
+        mx.eval(value)
+        del tower, hidden, norm
+        mx.clear_cache()
+        return value
 
     def conditions(self, request):
         from ...lm.conditions import Condition, format_condition
 
         caption, lyrics = format_condition(Condition(**request))
         embeddings, hits = [], {}
-        for name, text, limit, tower in (("prompt", caption, 512, self.prompt), ("lyric", lyrics, 2048, self.lyric)):
+        specs = (
+            ("prompt", "prompt_encoder", caption, 512, self.prompt),
+            ("lyric", "lyrics_encoder", lyrics, 2048, self.lyric),
+        )
+        for name, prefix, text, limit, tower in specs:
             cache = self.text_cache[name]
             hits[name] = text in cache
             if hits[name]:
                 cache.move_to_end(text)
             else:
                 ids = self.tokenizer(text, truncation=True, max_length=limit)["input_ids"]
-                value = tower.compiled(self.embed[name](mx.array(ids))[None], "causal")[0]
+                if self.on_demand_encoders:
+                    value = self._encode_on_demand(prefix, ids)
+                else:
+                    value = tower.compiled(self.embed[name](mx.array(ids))[None], "causal")[0]
                 cache[text] = value
                 if len(cache) > 8:
                     cache.popitem(last=False)
@@ -284,6 +343,7 @@ class AceMusicFlashDiT:
         started = perf_counter()
         states, hits = self.conditions(request)
         mx.eval(states)
+        mx.clear_cache()
         now = perf_counter()
         return {"seconds": now - started, "finished_at": now, "cache_hits": hits}
 
@@ -303,7 +363,7 @@ class AceMusicFlashDiT:
         return self._linear(expanded.reshape(latent.shape[0], -1), "flow_head")
 
     def generate(
-        self, ids, condition, reference, *, seed, redo, steps, scale, sampler="ab3", noise=None, full_context=False
+        self, ids, condition, reference, *, seed, redo, steps, scale, sampler=DEFAULT_SAMPLER, noise=None, full_context=False
     ):
         frames = len(ids)
         # The live streaming path keeps its original padded 768-frame shape; the rows past the
@@ -398,7 +458,9 @@ class AceMusicFlashDiT:
         grid = mx.linspace(1, 0, steps + 1)
         shift = opts["shift"]
         grid = (shift * grid / (1 + (shift - 1) * grid)).tolist()
-        if sampler == "ab3":
+        if sampler == "midpoint":
+            result = midpoint(noise, grid, velocity, update)
+        elif sampler == "ab3":
             result = ab3(noise, grid, velocity, update)
         else:
             result = noise
@@ -423,7 +485,7 @@ class AceMusicFlashDiT:
             "condition_seconds": condition_done - started,
             "seconds": perf_counter() - started,
             "steps": steps,
-            "nfe": steps + int(sampler == "ab3"),
+            "nfe": evaluations(sampler, steps),
             "sampler": sampler,
             "gdn_backend": "mlx",
             "shift": shift,

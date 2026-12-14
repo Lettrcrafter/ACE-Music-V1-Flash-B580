@@ -5,6 +5,7 @@
 //! user set, the saved manual choice, the recommendation. A setting nobody chose and no
 //! plan covers stays at the executor's own default.
 use acemusic::hardware::Hardware;
+use acemusic::models::mlx_precision;
 use acemusic::plan::{self, Plan, Precision, Runtime};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -13,6 +14,11 @@ use std::path::Path;
 #[derive(Default)]
 pub struct Flags {
     pub precision: Option<Precision>,
+    /// `--bits` was given for this launch.
+    pub bits: bool,
+    /// The MLX width last applied with the page's precision switch (4, 8 or 16), from the
+    /// settings file's `mlx_bits`.
+    pub mlx_bits: Option<u8>,
     pub target: Option<std::path::PathBuf>,
     pub explicit_drafter: bool,
     pub music_drafter_target: Option<std::path::PathBuf>,
@@ -31,6 +37,17 @@ pub struct Launch {
     pub staged: bool,
     /// For `GET /api/launch` and the log: what was found, recommended and applied.
     pub report: Value,
+}
+
+/// The staged 4B LM is unloaded before DiT, so its peak is independent of XL.
+/// YuE2 shares the AR prefix with NAR and benefits from the same 8-bit floor.
+pub fn music_mlx_bits(step_lm: Option<&str>, staged: bool, ram: Option<u64>) -> &'static str {
+    let minimum = if step_lm.is_none() || staged { 16 } else { 24 };
+    if step_lm == Some("0.6B") || ram.is_some_and(|bytes| bytes >= (minimum << 30)) {
+        "8"
+    } else {
+        "4"
+    }
 }
 
 /// Each depth uses its own cache layout. Resolve the choice before starting workers.
@@ -67,8 +84,8 @@ const SWITCHES: [(&str, &str); 3] = [
 ];
 
 /// `saved` is the settings file's `launch` object: `{"mode": "auto" | "manual" | "off", ...}`
-/// with, in manual mode, any of the plan's fields. `environment` reads a variable of this
-/// process.
+/// with, in manual mode, any of `settings::LAUNCH_CHOICES`. `environment` reads a variable
+/// of this process.
 pub fn decide(
     hardware: &Hardware,
     flags: &Flags,
@@ -128,9 +145,8 @@ pub fn decide(
                 .extend(["--drafter".into(), drafter.to_string_lossy().into_owned()]);
             applied.insert("drafter".into(), json!(drafter));
         } else {
-            notes.push(
-                "No draft model in MODELS/drafter; the language model decodes alone.".into(),
-            );
+            notes
+                .push("No draft model in MODELS/drafter; the language model decodes alone.".into());
         }
         launch.staged = flags.staged;
         applied.insert("staged".into(), json!(launch.staged));
@@ -144,6 +160,19 @@ pub fn decide(
         || environment("ACEMUSIC_AUTO_CONFIG").as_deref() == Some("0")
         || (recommended.is_none() && mode != "manual");
     if off {
+        // Do not apply saved tuning when automatic configuration is disabled.
+        // An 8-bit-only folder still needs its width to locate the checkpoint.
+        if !flags.other_runtime
+            && !flags.bits
+            && flags.target.is_none()
+            && recommended
+                .as_ref()
+                .is_some_and(|plan| plan.runtime == Runtime::Mlx)
+            && acemusic::models::mlx_width(models, None) == Some(8)
+        {
+            launch.arguments.extend(["--bits".into(), "8".into()]);
+            report["applied"]["precision"] = json!("int8");
+        }
         launch.report = report;
         return launch;
     }
@@ -158,19 +187,49 @@ pub fn decide(
         .unwrap_or_else(|| json!({}));
     if mode == "manual" {
         for (key, value) in saved.as_object().into_iter().flatten() {
-            if key != "mode" && !value.is_null() {
-                chosen[key] = value.clone();
+            if value.is_null() || !acemusic::settings::LAUNCH_CHOICES.contains(&key.as_str()) {
+                continue;
+            }
+            // The page checks what it saves; a hand-edited file may still hold a value that
+            // cannot be used. It is ignored, and the note says so.
+            match acemusic::settings::check_launch_choice(key, value) {
+                Ok(()) => chosen[key] = value.clone(),
+                Err(error) => {
+                    notes.push(format!("Ignoring the saved launch choice {key}: {error}"))
+                }
             }
         }
     }
+    let with_drafter = chosen["with_drafter"].as_bool();
     let mut applied = serde_json::Map::new();
 
     if recommended
         .as_ref()
         .is_some_and(|plan| plan.runtime == Runtime::Mlx)
     {
-        // MLX takes its precision from --bits and the page; only the order of the stages
-        // is chosen here.
+        // An explicit target or --bits always wins. If a different folder
+        // only has another width, use it for this launch and keep the preference.
+        let saved = flags.mlx_bits.filter(|bits| mlx_precision(*bits).is_some());
+        let resolved = if flags.target.is_some() {
+            saved
+        } else {
+            acemusic::models::mlx_width(models, saved).or(saved)
+        };
+        if !flags.bits
+            && let Some(bits) = resolved
+            && (saved.is_some() || bits != 4)
+            && let Some(precision) = mlx_precision(bits)
+        {
+            if let Some(wanted) = saved
+                && wanted != bits
+            {
+                notes.push(format!(
+                    "No {wanted}-bit MLX weights in this folder. Loading {bits}-bit."
+                ));
+            }
+            launch.arguments.extend(["--bits".into(), bits.to_string()]);
+            applied.insert("precision".into(), json!(precision.name()));
+        }
         launch.staged = flags.staged || chosen["staged"].as_bool().unwrap_or(false);
         applied.insert("staged".into(), json!(launch.staged));
         report["applied"] = Value::Object(applied);
@@ -271,6 +330,7 @@ pub fn decide(
         {
             applied.insert("audio_vram_gib".into(), json!(gib));
         }
+        compile_audio(&chosen, environment, &mut launch, &mut applied);
         report["applied"] = Value::Object(applied);
         report["notes"] = json!(notes);
         launch.report = report;
@@ -300,14 +360,25 @@ pub fn decide(
     launch.staged = flags.staged || chosen["staged"].as_bool().unwrap_or(false);
     applied.insert("staged".into(), json!(launch.staged));
     let mut managed_drafter = false;
-    if !flags.explicit_drafter
+    let prepared = !flags.explicit_drafter
         && flags.music_drafter_target.as_ref().is_some_and(|prepared| {
             target == *prepared
                 || target
                     .canonicalize()
                     .is_ok_and(|path| Some(path) == prepared.canonicalize().ok())
-        })
-    {
+        });
+    if prepared && with_drafter == Some(false) {
+        notes.push(
+            "The prepared drafter is off (with_drafter: false); the language model decodes alone."
+                .into(),
+        );
+    } else if !prepared && !flags.explicit_drafter && with_drafter == Some(true) {
+        notes.push(
+            "with_drafter is true, but no drafter is prepared for this language model; \
+             `acemusic setup --with-drafter` prepares one."
+                .into(),
+        );
+    } else if prepared {
         let cache = target.join(".acemusic/drafter");
         if cache.join("model.safetensors").is_file() && cache.join("config.json").is_file() {
             launch
@@ -373,6 +444,7 @@ pub fn decide(
     {
         applied.insert("audio_vram_gib".into(), json!(gib));
     }
+    compile_audio(&chosen, environment, &mut launch, &mut applied);
     if cfg!(windows) {
         // The Windows build of vLLM has no FlashInfer sampler, and its logs are UTF-8.
         set("VLLM_USE_FLASHINFER_SAMPLER", "0".into(), &mut launch);
@@ -382,6 +454,31 @@ pub fn decide(
     report["notes"] = json!(notes);
     launch.report = report;
     launch
+}
+
+/// The saved `compile_audio` choice as `ACEMUSIC_COMPILE` for the PyTorch audio workers.
+/// Without it nothing is set, so the executor keeps its own default; a variable the user
+/// set wins, as for the memory switches.
+fn compile_audio(
+    chosen: &Value,
+    environment: &dyn Fn(&str) -> Option<String>,
+    launch: &mut Launch,
+    applied: &mut serde_json::Map<String, Value>,
+) {
+    let Some(wanted) = chosen["compile_audio"].as_bool() else {
+        return;
+    };
+    let effective = match environment("ACEMUSIC_COMPILE") {
+        Some(value) => value == "1",
+        None => {
+            let value = if wanted { "1" } else { "0" };
+            launch
+                .environment
+                .push(("ACEMUSIC_COMPILE".into(), value.into()));
+            wanted
+        }
+    };
+    applied.insert("compile_audio".into(), json!(effective));
 }
 
 /// One line for the service log.
@@ -526,7 +623,10 @@ mod tests {
             argument(&launch, "--drafter"),
             Some(root.join("drafter").to_str().unwrap())
         );
-        assert_eq!(launch.report["applied"]["drafter"], json!(root.join("drafter")));
+        assert_eq!(
+            launch.report["applied"]["drafter"],
+            json!(root.join("drafter"))
+        );
 
         // Without the drafter's weights the language model runs alone, and the note says so.
         let bare = models(&["lm", "drafter"]);
@@ -559,9 +659,13 @@ mod tests {
             &|_| None,
         );
         assert_eq!(argument(&explicit, "--drafter"), None);
-        let off = decide(&moore_threads(), &Flags::default(), &json!({}), &root, &|name| {
-            (name == "ACEMUSIC_AUTO_CONFIG").then(|| "0".to_string())
-        });
+        let off = decide(
+            &moore_threads(),
+            &Flags::default(),
+            &json!({}),
+            &root,
+            &|name| (name == "ACEMUSIC_AUTO_CONFIG").then(|| "0".to_string()),
+        );
         assert_eq!(argument(&off, "--backend"), None);
     }
 
@@ -777,6 +881,17 @@ mod tests {
     }
 
     #[test]
+    fn step_precision_accounts_for_language_model_size_and_unified_memory() {
+        assert_eq!(music_mlx_bits(Some("4B"), false, None), "4");
+        assert_eq!(music_mlx_bits(Some("4B"), false, Some(16 << 30)), "4");
+        assert_eq!(music_mlx_bits(Some("4B"), true, Some(16 << 30)), "8");
+        assert_eq!(music_mlx_bits(Some("4B"), false, Some(24 << 30)), "8");
+        assert_eq!(music_mlx_bits(Some("0.6B"), false, Some(8 << 30)), "8");
+        assert_eq!(music_mlx_bits(None, false, Some(16 << 30)), "8");
+        assert_eq!(music_mlx_bits(None, false, Some(8 << 30)), "4");
+    }
+
+    #[test]
     fn apple_silicon_gets_only_the_order_of_the_stages() {
         let root = models(&["lm", "drafter"]);
         let mac = |chip: &str| Hardware {
@@ -824,6 +939,61 @@ mod tests {
         assert!(
             !streamed.staged && streamed.arguments.is_empty() && streamed.environment.is_empty()
         );
+        // The width last applied with the page's switch is loaded again; --bits comes first.
+        let bf16 = Flags {
+            mlx_bits: Some(16),
+            ..Flags::default()
+        };
+        let kept = decide(&mac("Apple M2"), &bf16, &json!({}), &root, &|_| None);
+        assert_eq!(argument(&kept, "--bits"), Some("16"));
+        assert_eq!(kept.report["applied"]["precision"], "bf16");
+        assert!(summary(&kept.report).contains("language model bf16, staged"));
+        let given = Flags { bits: true, ..bf16 };
+        let flagged = decide(&mac("Apple M2"), &given, &json!({}), &root, &|_| None);
+        assert!(flagged.arguments.is_empty());
+        let unknown = Flags {
+            mlx_bits: Some(3),
+            ..Flags::default()
+        };
+        assert!(
+            decide(&mac("Apple M2"), &unknown, &json!({}), &root, &|_| None)
+                .arguments
+                .is_empty()
+        );
+
+        // The page remembers a width across folder changes. Only fall back if
+        // the new folder cannot supply it, and never change a CLI override.
+        for (names, preferred, expected) in [
+            (vec!["lm-mlx-4bit"], Some(8), "4"),
+            (vec!["lm-mlx-8bit"], Some(8), "8"),
+            (vec!["lm-mlx-8bit"], None, "8"),
+            (vec!["lm-mlx-8bit", "lm-mlx-4bit"], Some(16), "4"),
+            (vec!["lm", "lm-mlx-4bit"], Some(8), "8"),
+            (vec!["lm", "lm-mlx-8bit"], Some(16), "16"),
+        ] {
+            let directory = models(&names);
+            let mut flags = Flags {
+                mlx_bits: preferred,
+                ..Flags::default()
+            };
+            let choose =
+                |flags: &Flags| decide(&mac("Apple M2"), flags, &json!({}), &directory, &|_| None);
+            assert_eq!(argument(&choose(&flags), "--bits"), Some(expected));
+            let off = decide(
+                &mac("Apple M2"),
+                &flags,
+                &json!({"mode":"off"}),
+                &directory,
+                &|_| None,
+            );
+            assert_eq!(
+                argument(&off, "--bits"),
+                (names == ["lm-mlx-8bit"]).then_some("8")
+            );
+            flags.bits = true;
+            assert_eq!(argument(&choose(&flags), "--bits"), None);
+            std::fs::remove_dir_all(directory).unwrap();
+        }
     }
 
     #[test]
@@ -967,5 +1137,201 @@ mod tests {
                 .any(|note| note.as_str().unwrap().contains("needs more GPU memory"))
         );
         assert!(summary(&launch.report).contains("language model bf16, streamed, low_vram"));
+    }
+
+    fn notes(launch: &Launch) -> Vec<&str> {
+        launch.report["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|note| note.as_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn compile_audio_sets_acemusic_compile_only_when_saved() {
+        let root = models(&["lm", "lm-int8", "lm-int4"]);
+        let launch = |saved: Value, environment: &dyn Fn(&str) -> Option<String>| {
+            decide(
+                &computer(10, Family::Ampere),
+                &Flags::default(),
+                &saved,
+                &root,
+                environment,
+            )
+        };
+        let on = launch(json!({"mode": "manual", "compile_audio": true}), &|_| None);
+        assert_eq!(variable(&on, "ACEMUSIC_COMPILE"), Some("1"));
+        assert_eq!(on.report["applied"]["compile_audio"], true);
+        let off = launch(json!({"mode": "manual", "compile_audio": false}), &|_| None);
+        assert_eq!(variable(&off, "ACEMUSIC_COMPILE"), Some("0"));
+        assert_eq!(off.report["applied"]["compile_audio"], false);
+        // Left out, nothing is passed and the report does not mention it: the executor keeps
+        // its own default, and everything else is as it was.
+        let reference = launch(json!({}), &|_| None);
+        for saved in [
+            json!({}),
+            json!({"mode": "manual"}),
+            json!({"mode": "manual", "compile_audio": null, "with_drafter": null}),
+        ] {
+            let plain = launch(saved, &|_| None);
+            assert_eq!(variable(&plain, "ACEMUSIC_COMPILE"), None);
+            assert!(plain.report["applied"].get("compile_audio").is_none());
+            assert_eq!(plain.arguments, reference.arguments);
+            assert_eq!(plain.environment, reference.environment);
+            assert_eq!(plain.report["applied"], reference.report["applied"]);
+            assert_eq!(plain.report["notes"], reference.report["notes"]);
+        }
+        // A variable the user set, to any value, is theirs.
+        let user = launch(json!({"mode": "manual", "compile_audio": true}), &|name| {
+            (name == "ACEMUSIC_COMPILE").then(|| "0".to_string())
+        });
+        assert_eq!(variable(&user, "ACEMUSIC_COMPILE"), None);
+        assert_eq!(user.report["applied"]["compile_audio"], false);
+        // Only a manual launch reads it.
+        let auto = launch(json!({"mode": "auto", "compile_audio": true}), &|_| None);
+        assert_eq!(variable(&auto, "ACEMUSIC_COMPILE"), None);
+        let untouched = launch(json!({"mode": "off", "compile_audio": true}), &|_| None);
+        assert!(untouched.environment.is_empty());
+        // An AMD card runs the same PyTorch audio workers.
+        let mut amd = computer(16, Family::Unknown);
+        amd.gpus[0].vendor = "amd";
+        let rocm = decide(
+            &amd,
+            &Flags::default(),
+            &json!({"mode": "manual", "compile_audio": false}),
+            &root,
+            &|_| None,
+        );
+        assert_eq!(variable(&rocm, "ACEMUSIC_COMPILE"), Some("0"));
+        assert_eq!(rocm.report["applied"]["compile_audio"], false);
+    }
+
+    #[test]
+    fn with_drafter_turns_the_prepared_drafter_on_or_off() {
+        let root = models(&["lm", "lm-int8"]);
+        let target = root.join("lm-int8");
+        let cache = target.join(".acemusic/drafter");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("model.safetensors"), []).unwrap();
+        std::fs::write(cache.join("config.json"), "{}").unwrap();
+        let prepared = || Flags {
+            music_drafter_target: Some(target.clone()),
+            ..Flags::default()
+        };
+        let launch = |flags: &Flags, saved: Value| {
+            decide(&computer(10, Family::Ampere), flags, &saved, &root, &|_| {
+                None
+            })
+        };
+        let drafted = launch(&prepared(), json!({"mode": "manual"}));
+        assert_eq!(argument(&drafted, "--drafter"), cache.to_str());
+        // true asks for what a prepared drafter gets anyway.
+        let on = launch(&prepared(), json!({"mode": "manual", "with_drafter": true}));
+        assert_eq!(on.arguments, drafted.arguments);
+        assert_eq!(on.environment, drafted.environment);
+        assert_eq!(on.report["applied"], drafted.report["applied"]);
+        assert_eq!(on.report["notes"], drafted.report["notes"]);
+        // false leaves it out, and the cache keeps the plain-decoding budget.
+        let off = launch(
+            &prepared(),
+            json!({"mode": "manual", "with_drafter": false}),
+        );
+        assert_eq!(argument(&off, "--drafter"), None);
+        assert_eq!(argument(&off, "--kv-cache-memory-bytes"), Some("536870912"));
+        assert!(off.report["applied"].get("drafter").is_none());
+        assert!(
+            notes(&off)
+                .iter()
+                .any(|note| note.contains("with_drafter: false")),
+            "{:?}",
+            notes(&off)
+        );
+        // A drafter the caller named is theirs, whatever was saved.
+        let explicit = launch(
+            &Flags {
+                explicit_drafter: true,
+                ..prepared()
+            },
+            json!({"mode": "manual", "with_drafter": false}),
+        );
+        assert_eq!(argument(&explicit, "--drafter"), None);
+        assert!(
+            notes(&explicit)
+                .iter()
+                .all(|note| !note.contains("drafter"))
+        );
+        // Asked for with none prepared for this language model: the note says how to get one.
+        let missing = launch(
+            &Flags::default(),
+            json!({"mode": "manual", "with_drafter": true}),
+        );
+        assert_eq!(argument(&missing, "--drafter"), None);
+        assert!(
+            notes(&missing)
+                .iter()
+                .any(|note| note.contains("acemusic setup --with-drafter")),
+            "{:?}",
+            notes(&missing)
+        );
+        // Only a manual launch reads it.
+        let auto = launch(&prepared(), json!({"mode": "auto", "with_drafter": false}));
+        assert_eq!(argument(&auto, "--drafter"), cache.to_str());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_saved_choice_that_cannot_be_used_is_ignored_and_named() {
+        let root = models(&["lm", "lm-int8", "lm-int4", "lm-fp8", "lm-mxfp8"]);
+        let saved = json!({
+            "mode": "manual", "precision": "fp16", "low_vram": "yes",
+            "compile_audio": 1, "split_vocab": false,
+        });
+        let launch = decide(
+            &computer(10, Family::Ampere),
+            &Flags::default(),
+            &saved,
+            &root,
+            &|_| None,
+        );
+        // The recommendation stands where the saved value is unusable; the valid choice
+        // beside it still counts.
+        assert_eq!(launch.report["applied"]["precision"], "int8");
+        assert_eq!(
+            argument(&launch, "--target"),
+            Some(root.join("lm-int8").to_str().unwrap())
+        );
+        assert_eq!(variable(&launch, "ACEMUSIC_LOW_VRAM"), Some("1"));
+        assert_eq!(variable(&launch, "ACEMUSIC_SPLIT_VOCAB"), None);
+        assert_eq!(variable(&launch, "ACEMUSIC_COMPILE"), None);
+        let notes = notes(&launch);
+        for expected in [
+            r#"Ignoring the saved launch choice precision: Unknown precision "fp16"; use one of bf16, int8, int4, fp8, mxfp8"#,
+            "Ignoring the saved launch choice low_vram: Invalid value for low_vram",
+            "Ignoring the saved launch choice compile_audio: Invalid value for compile_audio",
+        ] {
+            assert!(notes.contains(&expected), "{expected} not in {notes:?}");
+        }
+        // Each documented precision is loaded as saved.
+        for precision in Precision::ALL {
+            let launch = decide(
+                &computer(10, Family::Ampere),
+                &Flags::default(),
+                &json!({"mode": "manual", "precision": precision.name()}),
+                &root,
+                &|_| None,
+            );
+            assert_eq!(launch.report["applied"]["precision"], precision.name());
+            assert!(
+                launch.report["notes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|note| !note.as_str().unwrap().starts_with("Ignoring")),
+                "{}",
+                launch.report["notes"]
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

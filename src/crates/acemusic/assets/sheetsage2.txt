@@ -1,4 +1,5 @@
-A cover needs SheetSage2, which turns a song into a musical score. Install it once:
+For cover transcription, run acemusic setup --sheetsage2 or use the desktop model setup.
+To use a separate installation instead:
   1. Request access on Hugging Face to m-a-p/SheetSage2 and m-a-p/MERT-v2-FullSong.
   2. In a new folder:
        hf download m-a-p/SheetSage2 --local-dir SheetSage2

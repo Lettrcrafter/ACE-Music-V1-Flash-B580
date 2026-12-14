@@ -43,6 +43,20 @@ fn append(builder: &mut tar::Builder<GzEncoder<Vec<u8>>>, root: &Path, path: &Pa
 fn main() {
     let manifest = env::var("CARGO_MANIFEST_DIR").unwrap();
     let root = Path::new(&manifest).join("../../..");
+    // WildSongBench is optional local evaluation data. Keep it out of release builds.
+    let web = root.join("src/web");
+    let local = web.join("wsb.local.json");
+    println!("cargo:rerun-if-changed={}", web.display());
+    let wsb = if env::var("PROFILE").as_deref() == Ok("debug") && local.is_file() {
+        fs::read(local).expect("read local WildSongBench examples")
+    } else {
+        b"[]".to_vec()
+    };
+    fs::write(
+        Path::new(&env::var("OUT_DIR").unwrap()).join("wsb.json"),
+        wsb,
+    )
+    .unwrap();
     assert!(
         root.join("uv.lock").is_file(),
         "Run uv lock before building a native release"

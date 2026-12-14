@@ -2,6 +2,7 @@
 //! Model parameter validation and Session's computation operations stay in Python.
 mod api;
 mod engine;
+mod guard;
 mod launch;
 mod library;
 mod profile;
@@ -25,6 +26,7 @@ use std::{
     },
     time::Duration,
 };
+pub(crate) use store::write_atomic;
 use store::{Job, Store, now};
 use uuid::Uuid;
 
@@ -212,6 +214,19 @@ impl App {
     fn create(&self, input: Value) -> Result<Value> {
         let _admission = self.admission.lock().unwrap();
         self.require_ready()?;
+        let mut reference_checkpoint = None;
+        if let Some(reference) = input.get("reference_id") {
+            // Only completed recordings in this service's library may condition a cover.
+            let key = reference.as_str().context("Expected a reference song ID")?;
+            let source = self.store.lock().unwrap().get(key)?;
+            if source.status != "complete" || source.samples == 0 {
+                bail!("Choose a completed song with audio");
+            }
+            // Only the store can supply a checkpoint. Never accept a path in the request.
+            if source.options["model"] == "ace-step-1.5" {
+                reference_checkpoint = source.checkpoint.clone();
+            }
+        }
         let first = self.engine().call("normalize", input.clone())?;
         let count = first["batch_count"]
             .as_u64()
@@ -230,7 +245,10 @@ impl App {
                     }),
                 )?
             };
-            let options = normalized["options"].clone();
+            let mut options = normalized["options"].clone();
+            if let Some(name) = &reference_checkpoint {
+                options["reference_checkpoint"] = json!(name);
+            }
             let id = new_id();
             fs::create_dir_all(self.root.join(&id))?;
             jobs.push(Job {
@@ -382,6 +400,12 @@ impl App {
             }
             "retake" => {
                 self.require_ready()?;
+                if job.options["model"]
+                    .as_str()
+                    .is_some_and(|model| model != "flash")
+                {
+                    bail!("Retake requires Flash");
+                }
                 self.check_model_settings(&job)?;
                 let running = self.current_group()?;
                 if !running.is_empty() && running != [id] {
@@ -463,6 +487,28 @@ impl App {
     }
 
     fn check_model_settings(&self, job: &Job) -> Result<()> {
+        let model = job.options["model"].as_str().unwrap_or("flash");
+        if self.launch["model"].as_str().unwrap_or("flash") != model {
+            bail!("Select the original generation model before resuming this song");
+        }
+        if matches!(model, "yue2" | acemusic::addons::STEP10_MODEL) {
+            return Ok(());
+        }
+        if model == acemusic::addons::STEP_MODEL {
+            // Older songs did not record a decoder. Only enforce a known choice.
+            if job.options["step_vae"].is_string()
+                && self.launch["step_vae"] != job.options["step_vae"]
+            {
+                bail!("Select the original ACE-Step VAE before resuming this song");
+            }
+            if ["step_lm", "step_dit"]
+                .iter()
+                .any(|key| self.launch[*key] != job.options[*key])
+            {
+                bail!("Select the original ACE-Step LM and DiT before resuming this song");
+            }
+            return Ok(());
+        }
         // Sessions created before selectable depth ran with two passes.
         let previous = job.options["loop_depth"].as_u64().unwrap_or(2);
         if self.launch["loop_depth"] != previous {
@@ -606,7 +652,20 @@ fn write_settings(values: &Value) -> Result<()> {
 pub fn serve(options: &ArgMatches) -> Result<i32> {
     let mut options = options.clone();
     loop {
-        let code = serve_once(&options)?;
+        let mut pending = None;
+        let code = match serve_once(&options, &mut pending) {
+            Ok(code) => code,
+            Err(error) => {
+                let Some(change) = pending else {
+                    return Err(error);
+                };
+                if !change.finish(false)? {
+                    return Err(error);
+                }
+                eprintln!("Model switch failed, restoring previous selection: {error:#}");
+                75
+            }
+        };
         if code != 75 {
             return Ok(code);
         }
@@ -615,7 +674,10 @@ pub fn serve(options: &ArgMatches) -> Result<i32> {
     }
 }
 
-fn serve_once(options: &ArgMatches) -> Result<i32> {
+fn serve_once(
+    options: &ArgMatches,
+    pending: &mut Option<acemusic::settings::ModelSwitch>,
+) -> Result<i32> {
     // Bind before starting any model process: a duplicate listener must allocate no GPU memory.
     use acemusic::address;
     // A port the user named is taken as given. Without one, the first free port of the
@@ -719,12 +781,102 @@ fn serve_once(options: &ArgMatches) -> Result<i32> {
         std::env::var("ACEMUSIC_LOOP_DEPTH").ok().as_deref(),
         &saved["launch"],
     )?;
+    let flash_override = given("commands");
+    let selection = crate::args::model_selection(
+        options,
+        if flash_override {
+            &Value::Null
+        } else {
+            &saved["launch"]
+        },
+    )?;
+    let step = selection.step;
+    // Re-evaluate on every restart, including a switch from Settings.
+    // Only a launch using saved model choices may confirm or revert a switch.
+    // Do this after acquiring the listener and library locks, so a second
+    // invocation cannot undo a change while the first is warming up.
+    if ![
+        "model", "commands", "step-lm", "step-dit", "step-vae", "models", "out",
+    ]
+    .iter()
+    .any(|name| given(name))
+    {
+        *pending = acemusic::settings::ModelSwitch::pending(&saved);
+    }
+    let runtime = acemusic::runtime::Launch::resolve(&launch_options, &saved["launch"]);
+    let mlx = runtime.executor == acemusic::runtime::Profile::Mlx;
+    let vllm = runtime.executor == acemusic::runtime::Profile::Step15Vllm;
+    if selection.any()
+        && !mlx
+        && (launch_options["backend"] == "mlx" || launch_options["lm-backend"] == "mlx")
+    {
+        bail!("MLX needs Apple silicon, the mlx extra and no PyTorch device override");
+    }
+    runtime.prepare(|line| eprintln!("{line}"))?;
+    let yue2 = acemusic::addons::check_yue2(&models);
+    let yue2_ready = yue2.is_ok();
+    let mut audio_leases = Vec::new();
+    if selection.step10 {
+        acemusic::addons::check_step10(&models)?;
+        audio_leases.push(acemusic::fetch::model_read_lease(&models.join("step10"))?);
+    }
+    if selection.yue2 {
+        if given("commands") {
+            bail!("Custom worker commands cannot select YuE2");
+        }
+        yue2?;
+        for folder in ["yue2", "yue2/vae"] {
+            audio_leases.push(acemusic::fetch::model_read_lease(&models.join(folder))?);
+        }
+    }
+    if selection.any()
+        && ([
+            "target",
+            "drafter",
+            "dit",
+            "decoder",
+            "commands",
+            "loop-depth",
+            "draft-text",
+            "draft-music",
+            "ar-python",
+            "audio-python",
+        ]
+        .iter()
+        .any(|key| given(key))
+            || ((selection.yue2 || selection.step10)
+                && (given("lm-device") || given("lm-backend") || given("staged")))
+            || (given("bits") && (!mlx || selection.step10))
+            || (vllm && given("staged"))
+            || other("backend", if mlx { "mlx" } else { "pytorch" })
+            || (!vllm
+                && (other("lm-backend", if mlx { "mlx" } else { "transformers" })
+                    || given("kv-cache-memory-bytes")
+                    || given("gpu-memory-utilization"))))
+    {
+        bail!(
+            "Incompatible launch flags. Use MLX on Apple silicon or PyTorch. Only ACE-Step 1.5 accepts a separate LM backend. --bits selects the MLX LM precision."
+        );
+    }
+    if let Some(recipe) = step {
+        recipe.check_in(&models, runtime.executor)?;
+        for folder in (acemusic::addons::Addons {
+            step,
+            ..Default::default()
+        })
+        .directories()
+        {
+            audio_leases.push(acemusic::fetch::model_read_lease(&models.join(folder))?);
+        }
+    }
     let mut chosen = launch::decide(
         &hardware,
         &launch::Flags {
             precision: options
                 .get_one::<String>("precision")
                 .and_then(|text| acemusic::plan::Precision::parse(text)),
+            bits: given("bits"),
+            mlx_bits: acemusic::models::saved_mlx_width(&saved),
             target: options.get_one::<String>("target").map(PathBuf::from),
             explicit_drafter: given("drafter"),
             music_drafter_target: saved["music_drafter_target"].as_str().map(PathBuf::from),
@@ -747,6 +899,88 @@ fn serve_once(options: &ArgMatches) -> Result<i32> {
     chosen
         .environment
         .push(("ACEMUSIC_LOOP_DEPTH".into(), loop_depth.to_string()));
+    let auto_mlx = mlx
+        && chosen.report["mode"] == "auto"
+        && std::env::var("ACEMUSIC_AUTO_CONFIG").as_deref() != Ok("0");
+    if let Some(recipe) = step {
+        // Drop Flash-only precision, drafter, runtime and MLX arguments.
+        let dit = recipe.dits()[0];
+        chosen.arguments = vec![
+            "--step-lm".into(),
+            recipe.lm.into(),
+            "--step-dit".into(),
+            dit.into(),
+            "--step-vae".into(),
+            recipe.vae.into(),
+        ];
+        chosen.environment.clear();
+        chosen.staged = !vllm
+            && (options.get_flag("staged")
+                || chosen.report["applied"]["low_vram"] == true
+                || (mlx && chosen.staged)
+                || (auto_mlx && hardware.ram_bytes.is_some_and(|ram| ram < 24 << 30)));
+        chosen.report["applied"] = json!({"staged":chosen.staged});
+        chosen.report["model"] = json!(acemusic::addons::STEP_MODEL);
+        chosen.report["step_lm"] = json!(recipe.lm);
+        chosen.report["step_dit"] = json!(dit);
+        chosen.report["step_vae"] = json!(recipe.vae);
+        launch_options["model"] = chosen.report["model"].clone();
+        launch_options["step-lm"] = json!(recipe.lm);
+        launch_options["step-dit"] = json!(dit);
+        launch_options["step-vae"] = json!(recipe.vae);
+    }
+    if selection.yue2 || selection.step10 {
+        let (model, flag) = if selection.step10 {
+            (acemusic::addons::STEP10_MODEL, "--step10")
+        } else {
+            ("yue2", "--yue2")
+        };
+        chosen.arguments = vec![flag.into()];
+        chosen.environment.clear();
+        chosen.staged = false;
+        chosen.report["applied"] = json!({"staged":false});
+        chosen.report["model"] = json!(model);
+        launch_options["model"] = json!(model);
+    }
+    if selection.any() {
+        let backend = if mlx { "mlx" } else { "pytorch" };
+        chosen.report["applied"]["backend"] = json!(backend);
+        if !given("backend") {
+            chosen
+                .arguments
+                .extend(["--backend".into(), backend.into()]);
+        }
+        if vllm && !given("lm-backend") {
+            chosen
+                .arguments
+                .extend(["--lm-backend".into(), "vllm".into()]);
+        }
+        if mlx && !selection.step10 {
+            let explicit = options.get_one::<String>("bits");
+            let bits = explicit.map(String::as_str).unwrap_or_else(|| {
+                if auto_mlx {
+                    launch::music_mlx_bits(step.map(|r| r.lm), chosen.staged, hardware.ram_bytes)
+                } else {
+                    "4"
+                }
+            });
+            if explicit.is_none() {
+                chosen.arguments.extend(["--bits".into(), bits.into()]);
+            }
+            chosen.report["applied"]["bits"] = json!(bits);
+        }
+        chosen.report["notes"] = json!([]);
+    }
+    if given("model")
+        || given("step-lm")
+        || given("step-dit")
+        || given("step-vae")
+        || flash_override
+    {
+        chosen.report["model_source"] = json!("cli");
+    }
+    chosen.report["step10_ready"] = json!(acemusic::addons::check_step10(&models).is_ok());
+    chosen.report["yue2_ready"] = json!(yue2_ready);
     chosen.report["loop_depth"] = json!(loop_depth);
     chosen.report["loop_depth_source"] = json!(depth_source);
     chosen.report["saved"] = saved["launch"].clone();
@@ -754,7 +988,15 @@ fn serve_once(options: &ArgMatches) -> Result<i32> {
         chosen.report["log"] = json!(PathBuf::from(log));
     }
     launch_options["loop-depth"] = json!(loop_depth.to_string());
-    eprintln!("{}", launch::summary(&chosen.report));
+    if selection.step10 {
+        eprintln!("ACE-Step 1.0 · UMT5 + DiT + MusicDCAE");
+    } else if selection.yue2 {
+        eprintln!("YuE2 · AR + NAR + VAE");
+    } else if let Some(recipe) = step {
+        eprintln!("ACE-Step 1.5 · {} LM · {} DiT", recipe.lm, recipe.dits()[0]);
+    } else {
+        eprintln!("{}", launch::summary(&chosen.report));
+    }
     for note in chosen.report["notes"].as_array().into_iter().flatten() {
         eprintln!("  {}", note.as_str().unwrap_or_default());
     }
@@ -822,11 +1064,16 @@ fn serve_once(options: &ArgMatches) -> Result<i32> {
         arguments.push("--staged".into());
     }
     let weak = Arc::downgrade(&app);
-    let engine = Engine::spawn(&arguments, &chosen.environment, move |fact| {
-        if let Some(app) = weak.upgrade() {
-            app.fact(fact);
-        }
-    })?;
+    let engine = Engine::spawn(
+        runtime.executor,
+        &arguments,
+        &chosen.environment,
+        move |fact| {
+            if let Some(app) = weak.upgrade() {
+                app.fact(fact);
+            }
+        },
+    )?;
     app.engine
         .set(engine)
         .map_err(|_| anyhow::anyhow!("Engine already set"))?;
@@ -842,8 +1089,26 @@ fn serve_once(options: &ArgMatches) -> Result<i32> {
     }
     app.import()?;
     let scheduler_app = app.clone();
+    let mut switching = pending.take();
     let scheduler = std::thread::spawn(move || {
         while !scheduler_app.closing.load(Ordering::Acquire) {
+            if let Some(change) = &switching {
+                let readiness = scheduler_app.info.lock().unwrap()["readiness"].clone();
+                if readiness == "ready" || readiness == "failed" {
+                    let success = readiness == "ready";
+                    match change.finish(success) {
+                        Ok(true) if !success => {
+                            eprintln!("Model warmup failed, restoring the previous selection.");
+                            scheduler_app.restart.store(true, Ordering::Release);
+                            scheduler_app.closing.store(true, Ordering::Release);
+                            break;
+                        }
+                        Err(error) => eprintln!("Saving model selection: {error}"),
+                        _ => {}
+                    }
+                    switching = None;
+                }
+            }
             if let Err(error) = scheduler_app.dispatch() {
                 eprintln!("Dispatch: {error:#}");
             }

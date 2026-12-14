@@ -61,6 +61,7 @@ export class Score {
     this.canvas = canvas; this.onPosition = onPosition; this.onChange = onChange; this.onError = onError;
     this.source = ""; this.position = 0; this.wanted = false; this.finished = false;
     this.nodes = new Set(); this.selected = null; this.renderBars = 0; this.batch = 4;
+    this.volume = 1;
     new ResizeObserver(() => this.draw()).observe(canvas);
     this.bindEditor();
   }
@@ -89,9 +90,19 @@ export class Score {
     this.onPosition("paused", 0, 0);
     this.draw();
   }
+  // A shared output also adjusts notes that are already ringing.
+  setVolume(volume) {
+    this.volume = volume;
+    this.output?.gain.setTargetAtTime(volume, this.context.currentTime, 0.01);
+  }
   async toggle() {
     if (!this.model?.limit) return;
-    this.context ||= new AudioContext();
+    if (!this.context) {
+      this.context = new AudioContext();
+      this.output = this.context.createGain();
+      this.output.gain.value = this.volume;
+      this.output.connect(this.context.destination);
+    }
     await this.context.resume();
     if (!this.wanted && this.position >= this.model.limit && this.finished) this.position = 0;
     this.wanted = !this.wanted;
@@ -143,7 +154,7 @@ export class Score {
     volume.gain.setValueAtTime(.0001,when);
     volume.gain.linearRampToValueAtTime(.065,when + .012);
     volume.gain.exponentialRampToValueAtTime(.0001,end);
-    osc.connect(volume).connect(this.context.destination);
+    osc.connect(volume).connect(this.output);
     osc.start(when); osc.stop(end);
     this.nodes.add(osc);
     osc.onended = () => { this.nodes.delete(osc); osc.disconnect(); volume.disconnect(); };

@@ -67,7 +67,7 @@ pub fn environment_python(environment: &Path) -> Option<PathBuf> {
         .find(|python| python.is_file())
 }
 
-fn interpreter(environment: &Path) -> PathBuf {
+pub(crate) fn interpreter(environment: &Path) -> PathBuf {
     environment.join(if cfg!(windows) {
         "Scripts/python.exe"
     } else {
@@ -76,8 +76,16 @@ fn interpreter(environment: &Path) -> PathBuf {
 }
 
 fn ready_at(root: &Path) -> Option<PathBuf> {
-    let python = interpreter(&environment(root));
-    let marker = root.join(REVISION).join("ready");
+    let revision = root.join(REVISION);
+    let (python, marker) = if let Ok(name) = fs::read_to_string(revision.join("active")) {
+        let directory = revision.join(uuid::Uuid::parse_str(&name).ok()?.to_string());
+        (
+            interpreter(&directory.join("venv")),
+            directory.join("ready"),
+        )
+    } else {
+        (interpreter(&environment(root)), revision.join("ready"))
+    };
     (python.is_file() && fs::read_to_string(marker).ok().as_deref() == Some(REVISION))
         .then_some(python)
 }
@@ -86,16 +94,41 @@ pub fn ready_python() -> Option<PathBuf> {
     ready_at(&root())
 }
 
-/// The interpreter the user already activated or keeps beside the checkout.
+/// The source checkout containing `cwd`, if any.
 ///
-/// A checkout runs its own code, so its own environment comes before a managed runtime that
-/// holds an installed snapshot of that code - and before uv is asked to build one. Installers
-/// disagree on the variable they set (`VIRTUAL_ENV` for venv and uv, `CONDA_PREFIX` for
-/// conda, which sets neither of the others), so all of them are read. Without this a conda
-/// session looked like "no environment at all" and every command started a full uv download.
-pub fn checkout_python() -> Option<PathBuf> {
-    let cwd = env::current_dir().ok()?;
-    let checkout = cwd.ancestors().find(|p| p.join("acemusic").is_dir())?;
+/// A folder that merely contains an `acemusic` directory is not a checkout: the
+/// installed program creates data folders of that name, and treating one as a
+/// checkout let an unrelated activated environment (a conda base, say) stand in
+/// for the managed runtime. The engine module and the project file together are
+/// what a real checkout has.
+fn checkout_root_from(cwd: &Path) -> Option<PathBuf> {
+    cwd.ancestors()
+        .find(|p| p.join("acemusic/engine.py").is_file() && p.join("pyproject.toml").is_file())
+        .map(Path::to_path_buf)
+}
+
+fn checkout_root() -> Option<PathBuf> {
+    checkout_root_from(&env::current_dir().ok()?)
+}
+
+/// The environment kept beside the checkout. A checkout runs its own code, so its
+/// own environment comes before a managed runtime that holds an installed
+/// snapshot of that code.
+fn checkout_venv_python() -> Option<PathBuf> {
+    environment_python(&checkout_root()?.join(".venv"))
+}
+
+/// The interpreter the user activated in a shell inside the checkout.
+///
+/// Installers disagree on the variable they set (`VIRTUAL_ENV` for venv and uv,
+/// `CONDA_PREFIX` for conda, which sets neither of the others), so all of them
+/// are read. Without this a conda session looked like "no environment at all"
+/// and every command started a full uv download. But an activated environment is
+/// only a guess about intent - a conda base has no `acemusic` package - so it
+/// ranks below a ready managed runtime; `ACEMUSIC_PYTHON` remains the explicit
+/// way to choose a developer environment over the managed one.
+fn activated_checkout_python() -> Option<PathBuf> {
+    checkout_root()?;
     for variable in ["VIRTUAL_ENV", "CONDA_PREFIX"] {
         if let Some(prefix) = env::var_os(variable)
             && let Some(python) = environment_python(Path::new(&prefix))
@@ -103,58 +136,367 @@ pub fn checkout_python() -> Option<PathBuf> {
             return Some(python);
         }
     }
-    environment_python(&checkout.join(".venv"))
+    None
 }
 
-/// Keep explicit developer interpreter choices and source checkouts. Native
-/// installations take precedence over an unrelated activated environment once their
-/// managed runtime is ready.
-pub fn prepare_for_launch(progress: impl FnMut(&str)) -> Result<Option<PathBuf>> {
-    if env::var_os("ACEMUSIC_PYTHON").is_some() || checkout_python().is_some() {
-        return Ok(None);
+fn choose_python(
+    checkout_venv: Option<PathBuf>,
+    ready: Option<PathBuf>,
+    activated: Option<PathBuf>,
+) -> Option<PathBuf> {
+    checkout_venv.or(ready).or(activated)
+}
+
+/// The interpreter a launch should use when `ACEMUSIC_PYTHON` does not name one:
+/// the checkout's own environment, then the ready managed runtime, then an
+/// environment activated inside the checkout.
+pub fn preferred_python() -> Option<PathBuf> {
+    choose_python(
+        checkout_venv_python(),
+        ready_python(),
+        activated_checkout_python(),
+    )
+}
+
+/// A profile selects packages, never weights. XL, Turbo and SFT use the
+/// same environment. Only the optional vLLM backend changes the package set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Profile {
+    /// Same installation as Flash on Apple silicon, with explicit package checks.
+    Mlx,
+    Flash,
+    Yue2,
+    Step10,
+    Step15,
+    Step15Vllm,
+}
+
+/// Resolve directory aliases, but preserve the venv identity at the last symlink.
+pub fn same_interpreter(a: &Path, b: &Path) -> bool {
+    fn identity(path: &Path) -> Option<PathBuf> {
+        Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?))
     }
-    if let Some(python) = ready_python() {
-        return Ok(Some(python));
-    }
-    // Earlier wheels installed the native program beside Python. Keep those
-    // working environments usable, including a symlink to the installed CLI.
-    if env::current_exe()
-        .ok()
-        .and_then(|p| p.canonicalize().ok())
-        .is_some_and(|exe| {
-            exe.parent().is_some_and(|directory| {
-                directory
-                    .join(if cfg!(windows) {
-                        "python.exe"
-                    } else {
-                        "python"
-                    })
-                    .is_file()
-            })
+    a == b || identity(a).zip(identity(b)).is_some_and(|(a, b)| a == b)
+}
+
+fn external_python() -> Option<PathBuf> {
+    env::var_os("ACEMUSIC_PYTHON")
+        .map(PathBuf::from)
+        .or_else(checkout_venv_python)
+}
+
+fn wheel_python() -> Option<PathBuf> {
+    let exe = fs::canonicalize(env::current_exe().ok()?).ok()?;
+    environment_python(exe.parent()?)
+}
+
+impl Profile {
+    /// Flash and all optional generators use one native environment on Apple silicon.
+    pub fn shared_mlx() -> bool {
+        if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            return false;
+        }
+        // The service can create or repair a managed installation. For an
+        // existing external interpreter, probe the same one a launch would use.
+        let profile = Self::Mlx;
+        profile.python().is_none_or(|python| {
+            profile.managed().as_ref() == Some(&python) || profile.has_packages(&python)
         })
-    {
-        return Ok(None);
     }
-    ensure(progress).map(Some)
+
+    pub fn preferred(self) -> Self {
+        if matches!(self, Self::Yue2 | Self::Step10 | Self::Step15) && Self::shared_mlx() {
+            return Self::Mlx;
+        }
+        self
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Mlx => "mlx",
+            Self::Flash => "flash",
+            Self::Yue2 => "yue2",
+            Self::Step10 => "step10",
+            Self::Step15 => "step15",
+            Self::Step15Vllm => "step15-vllm",
+        }
+    }
+
+    fn base(self, root: &Path) -> PathBuf {
+        // Preserve existing Flash installations and the shared Python and uv cache.
+        if matches!(self, Self::Flash | Self::Mlx) {
+            return root.to_owned();
+        }
+        static PLATFORM: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            let os = env::consts::OS;
+            let arch = env::consts::ARCH;
+            let rocm = os == "linux"
+                && rocm_setup(os, crate::hardware::detect().gpu().map(|gpu| gpu.vendor));
+            let build = if rocm {
+                "rocm"
+            } else if os == "macos" {
+                "metal"
+            } else {
+                "cuda"
+            };
+            let version = if rocm { ROCM_PYTHON } else { MANAGED_PYTHON };
+            format!("{os}-{arch}-{build}-py{version}")
+        });
+        root.join("profiles")
+            .join(PLATFORM.as_str())
+            .join(self.name())
+    }
+
+    fn managed(self) -> Option<PathBuf> {
+        self.managed_at(&root())
+    }
+
+    fn managed_at(self, root: &Path) -> Option<PathBuf> {
+        let own = ready_at(&self.base(root));
+        if self == Self::Step15 && own.is_none() {
+            // The vLLM profile also installs the full step15 extra. Reuse its
+            // interpreter for Transformers without changing the LM backend.
+            // Keep installs and repairs in the requested profile's own directory.
+            return ready_at(&Self::Step15Vllm.base(root));
+        }
+        own
+    }
+
+    /// Only consider an explicitly selected interpreter or a verified installation.
+    /// An arbitrary python on PATH must not make an optional model appear ready.
+    pub fn python(self) -> Option<PathBuf> {
+        choose_python(
+            external_python(),
+            self.managed(),
+            activated_checkout_python(),
+        )
+        .or_else(wheel_python)
+    }
+
+    pub fn available(self) -> bool {
+        self.python()
+            .is_some_and(|python| self.has_packages(&python))
+    }
+
+    fn extras(self) -> &'static [&'static str] {
+        match self {
+            Self::Mlx => &["mlx"],
+            Self::Yue2 => &["yue2"],
+            Self::Step10 => &["step15", "step10"],
+            Self::Step15 => &["step15"],
+            Self::Step15Vllm => &["step15", "vllm"],
+            // Flash uses the platform defaults resolved during installation.
+            Self::Flash => &[],
+        }
+    }
+
+    pub(crate) fn has_packages(self, python: &Path) -> bool {
+        if self == Self::Flash {
+            return true;
+        }
+        let mut check = Command::new(python);
+        quiet_console(&mut check);
+        if self.managed().as_deref() == Some(python) {
+            isolate(&mut check);
+            check.arg("-I");
+        }
+        // Check the same backend modules as a fresh install, without importing
+        // a framework, initializing Metal or loading the model.
+        let code = backend_check(self.extras());
+        check
+            .args(["-c", &code])
+            .output()
+            .is_ok_and(|out| out.status.success())
+    }
+
+    pub fn prepare(self, mut progress: impl FnMut(&str)) -> Result<PathBuf> {
+        if let Some(python) = self.python() {
+            if self.has_packages(&python) {
+                return Ok(python);
+            }
+            if external_python().is_some() || self.managed().is_none() {
+                bail!(
+                    "Missing {} dependencies in {}. Install the matching extras in your environment or use the managed runtime.",
+                    self.name(),
+                    python.display()
+                );
+            }
+        }
+        progress(&format!("Preparing the {} environment…", self.name()));
+        ensure_profile(self, progress)
+    }
+
+    pub fn command(self) -> Command {
+        let interpreter = self
+            .python()
+            .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "python" } else { "python3" }));
+        let mut command = Command::new(&interpreter);
+        quiet_console(&mut command);
+        if self.managed().as_ref() == Some(&interpreter) {
+            isolate(&mut command);
+            // The executor starts its own worker interpreters with -m. Keep
+            // checkout files out of those imports as well.
+            command.env("PYTHONSAFEPATH", "1").arg("-I");
+        }
+        command
+    }
+}
+
+/// Resolve the same environment for a direct serve, a background launch and
+/// a settings restart. Never export a managed path as ACEMUSIC_PYTHON, which
+/// would pin subsequent restarts to the original model.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Launch {
+    pub executor: Profile,
+}
+
+impl Launch {
+    pub fn resolve(options: &serde_json::Value, saved: &serde_json::Value) -> Self {
+        let flash = options["commands"].is_string();
+        let step = options["step-lm"].is_string()
+            || options["step-dit"].is_string()
+            || options["step-vae"].is_string();
+        let model = options["model"].as_str().unwrap_or_else(|| {
+            if step {
+                crate::addons::STEP_MODEL
+            } else if flash {
+                "flash"
+            } else {
+                saved["model"].as_str().unwrap_or("flash")
+            }
+        });
+        let profile = match model {
+            crate::addons::STEP_MODEL if options["lm-backend"] == "vllm" => Profile::Step15Vllm,
+            crate::addons::STEP_MODEL => Profile::Step15,
+            "yue2" => Profile::Yue2,
+            crate::addons::STEP10_MODEL => Profile::Step10,
+            _ => Profile::Flash,
+        };
+        let force_torch = options["backend"].as_str().is_some_and(|v| v != "mlx")
+            || options["audio-device"].is_string()
+            || (profile != Profile::Flash
+                && (options["lm-device"].is_string()
+                    || options["lm-backend"].as_str().is_some_and(|v| v != "mlx")));
+        let executor = if force_torch {
+            profile
+        } else if profile == Profile::Step15
+            && options["lm-backend"].is_null()
+            && options["staged"].is_null()
+            && saved["mode"] != "off"
+            && env::var("ACEMUSIC_AUTO_CONFIG").as_deref() != Ok("0")
+            && Self::automatic_vllm()
+        {
+            Profile::Step15Vllm
+        } else {
+            profile.preferred()
+        };
+        Self { executor }
+    }
+
+    fn automatic_vllm() -> bool {
+        // Keep explicit device choices and low-memory staging independent of vLLM.
+        cfg!(target_os = "linux")
+            && crate::hardware::detect().gpu().is_some_and(|gpu| {
+                gpu.vendor == "nvidia"
+                    && gpu.free_bytes.unwrap_or(gpu.total_bytes) >= 24 * 1024_u64.pow(3)
+            })
+            && Profile::Step15Vllm.available()
+    }
+
+    pub fn prepare(&self, progress: impl FnMut(&str)) -> Result<()> {
+        self.executor.prepare(progress)?;
+        Ok(())
+    }
 }
 
 /// Do not inherit Python import overrides from a caller's shell or notebook.
 pub fn isolate(command: &mut Command) {
+    host_environment(command);
     for key in ["PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV", "CONDA_PREFIX"] {
         command.env_remove(key);
     }
     command.env("PYTHONNOUSERSITE", "1").env("PYTHONUTF8", "1");
 }
 
+/// Prepare a uv command that passes `--managed-python`. uv reads `UV_PYTHON_PREFERENCE` as
+/// `--python-preference` and refuses the two together, whatever the preference's value, so a
+/// user who sets it in their shell would see every setup stop. `--managed-python` already
+/// says which interpreters to use, so the preference is dropped for this command only.
+fn managed_python(command: &mut Command) {
+    command.env_remove("UV_PYTHON_PREFERENCE");
+}
+
 /// Child console windows are not useful inside a desktop setup screen on Windows.
+/// Children also get the system's environment rather than the AppImage's.
 pub fn quiet_console(command: &mut Command) {
+    host_environment(command);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
-    #[cfg(not(windows))]
-    let _ = command;
+}
+
+/// Variables the AppImage runtime sets to describe itself.
+const APPIMAGE_VARIABLES: [&str; 4] = ["APPDIR", "APPIMAGE", "ARGV0", "OWD"];
+
+/// Start a system program with the system's environment when this program runs from an
+/// AppImage.
+///
+/// The AppImage's start script points `LD_LIBRARY_PATH`, `PATH`, `XDG_DATA_DIRS`, the GTK,
+/// GIO and GStreamer module paths and similar variables into its mounted folder, so the
+/// bundled libraries are found first. Programs started from here (uv, its installer's curl,
+/// Python, the service and its workers) would load those libraries instead of their own and
+/// fail, for example curl with an older bundled libnghttp2. Every entry inside the mount is
+/// dropped; what the variables held before stays.
+pub fn host_environment(command: &mut Command) {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let Some(appdir) = env::var("APPDIR").ok().filter(|dir| !dir.is_empty()) else {
+        return;
+    };
+    let variables = env::vars_os()
+        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)));
+    for (key, value) in outside_appimage(&appdir, variables) {
+        match value {
+            Some(value) => command.env(key, value),
+            None => command.env_remove(key),
+        };
+    }
+}
+
+/// The changes `host_environment` makes: a new value, or `None` to remove the variable.
+fn outside_appimage(
+    appdir: &str,
+    variables: impl IntoIterator<Item = (String, String)>,
+) -> Vec<(String, Option<String>)> {
+    let appdir = appdir.trim_end_matches('/');
+    if appdir.is_empty() {
+        return Vec::new();
+    }
+    let inside = |entry: &str| {
+        entry
+            .strip_prefix(appdir)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    };
+    let mut changes = Vec::new();
+    for (key, value) in variables {
+        if APPIMAGE_VARIABLES.contains(&key.as_str()) {
+            changes.push((key, None));
+            continue;
+        }
+        if !value.split(':').any(inside) {
+            continue;
+        }
+        // An empty entry is one the start script made when the variable was unset before.
+        let kept: Vec<&str> = value
+            .split(':')
+            .filter(|entry| !entry.is_empty() && !inside(entry))
+            .collect();
+        changes.push((key, Some(kept.join(":")).filter(|value| !value.is_empty())));
+    }
+    changes
 }
 
 /// Stream both pipes while the child runs, so dependency downloads cannot deadlock
@@ -229,7 +571,7 @@ fn at_least(version: &str, minimum: &str) -> bool {
     version.len() == 3 && version >= minimum
 }
 
-fn find_uv(root: &Path, progress: &mut impl FnMut(&str)) -> Result<PathBuf> {
+pub(crate) fn find_uv(root: &Path, progress: &mut impl FnMut(&str)) -> Result<PathBuf> {
     let name = if cfg!(windows) { "uv.exe" } else { "uv" };
     if let Some(path) = env::var_os("ACEMUSIC_UV") {
         let path = PathBuf::from(path);
@@ -430,24 +772,31 @@ fn refuse_musa(name: Option<&str>) -> Result<()> {
     );
 }
 
-pub fn ensure(mut progress: impl FnMut(&str)) -> Result<PathBuf> {
+/// Explicit base setup stays independent of all downloaded model directories.
+pub fn ensure(progress: impl FnMut(&str)) -> Result<PathBuf> {
+    ensure_profile(Profile::Flash, progress)
+}
+
+fn ensure_profile(profile: Profile, mut progress: impl FnMut(&str)) -> Result<PathBuf> {
     let root = root();
-    let extras = extras(env::consts::OS, env::consts::ARCH)?;
+    let base = profile.base(&root);
+    let platform = extras(env::consts::OS, env::consts::ARCH)?;
     let hardware = crate::hardware::detect();
     refuse_musa(hardware.musa().map(|gpu| gpu.name.as_str()))?;
     let vendor = hardware.gpu().map(|gpu| gpu.vendor);
     refuse_cuda_for_amd(env::consts::OS, vendor)?;
     let rocm = rocm_setup(env::consts::OS, vendor);
-    // The ROCm environment has the same backends as the Linux CUDA one; only where their
-    // packages come from differs, so it is checked for the same packages.
-    let extras = if rocm {
-        vec!["pytorch", "vllm"]
+    if profile == Profile::Step15Vllm && cfg!(target_os = "macos") {
+        bail!("ACE-Step vLLM requires a supported GPU. Use Transformers on Apple silicon.");
+    }
+    let extras = if profile == Profile::Flash {
+        platform
     } else {
-        extras
+        profile.extras().to_vec()
     };
     // The Windows and Linux environment is the CUDA one: several GB that only an NVIDIA
     // GPU can use. Check before downloading it on an AMD or GPU-less machine.
-    if extras.contains(&"vllm") && hardware.gpus.is_empty() {
+    if !cfg!(target_os = "macos") && hardware.gpus.is_empty() {
         let looked = if cfg!(windows) {
             "nvidia-smi did not answer and no AMD adapter is among the display adapters"
         } else {
@@ -487,15 +836,29 @@ pub fn ensure(mut progress: impl FnMut(&str)) -> Result<PathBuf> {
             Err(error) => return Err(error.into()),
         }
     }
-    if let Some(python) = ready_at(&root) {
+    let ready = ready_at(&base);
+    if let Some(ref python) = ready
+        && profile.has_packages(python)
+    {
         progress("Python environment is ready; reusing installed dependencies.");
-        return Ok(python);
+        return Ok(python.clone());
     }
-    let directory = root.join(REVISION);
+    // A damaged published installation may still be in use. Repair it in
+    // a fresh directory and publish that path only after all checks pass.
+    let revision = base.join(REVISION);
+    let directory = if ready.is_some() || revision.join("active").exists() {
+        revision.join(uuid::Uuid::new_v4().to_string())
+    } else {
+        revision.clone()
+    };
+    let venv_path = directory.join("venv");
     // An install can finish without its marker being saved (the client was closed, the disk
     // was full). The environment is then complete, so check it before asking uv to sync.
-    let existing = interpreter(&environment(&root));
-    if existing.is_file() && validate_python(&existing, &directory, &extras).is_ok() {
+    let existing = interpreter(&venv_path);
+    if ready.is_none()
+        && existing.is_file()
+        && validate_python(&existing, &directory, &extras).is_ok()
+    {
         fs::write(directory.join("ready"), REVISION)?;
         progress(
             "Existing Python environment verified; restored its ready marker without reinstalling.",
@@ -516,6 +879,7 @@ pub fn ensure(mut progress: impl FnMut(&str)) -> Result<PathBuf> {
         ));
         let mut venv = Command::new(&uv);
         isolate(&mut venv);
+        managed_python(&mut venv);
         venv.args([
             "venv",
             "--clear",
@@ -523,14 +887,14 @@ pub fn ensure(mut progress: impl FnMut(&str)) -> Result<PathBuf> {
             ROCM_PYTHON,
             "--managed-python",
         ])
-        .arg(environment(&root))
+        .arg(&venv_path)
         .env("UV_PYTHON_INSTALL_DIR", root.join("python"))
         .env("UV_PYTHON_DOWNLOADS", "automatic");
         run(&mut venv, &mut progress)?;
         let mut vllm = Command::new(&uv);
         isolate(&mut vllm);
         vllm.args(["pip", "install", "--python"])
-            .arg(interpreter(&environment(&root)))
+            .arg(interpreter(&venv_path))
             .args([ROCM_VLLM, "--extra-index-url", ROCM_VLLM_INDEX]);
         run(&mut vllm, &mut progress).context(MANUAL_ROCM)?;
     }
@@ -539,6 +903,7 @@ pub fn ensure(mut progress: impl FnMut(&str)) -> Result<PathBuf> {
     ));
     let mut sync = Command::new(uv);
     isolate(&mut sync);
+    managed_python(&mut sync);
     sync.current_dir(&project)
         .args([
             "sync",
@@ -548,12 +913,11 @@ pub fn ensure(mut progress: impl FnMut(&str)) -> Result<PathBuf> {
             "--no-dev",
             "--no-editable",
         ])
-        .env("UV_PROJECT_ENVIRONMENT", environment(&root))
+        .env("UV_PROJECT_ENVIRONMENT", &venv_path)
         .env("UV_PYTHON_INSTALL_DIR", root.join("python"))
         .env("UV_PYTHON_DOWNLOADS", "automatic");
     if rocm {
-        // Keep the ROCm vLLM and PyTorch installed above; the extras would replace them with
-        // the CUDA builds that uv.lock names.
+        // Keep the ROCm vLLM and PyTorch installed above.
         sync.arg("--inexact");
     }
     // Published clients install exactly the dependency set tested with their sources: the
@@ -562,10 +926,17 @@ pub fn ensure(mut progress: impl FnMut(&str)) -> Result<PathBuf> {
     // the default index there (common in China) makes that resolution slow and then fails
     // it, because the lock names pypi.org. CI checks that uv.lock matches pyproject.toml.
     sync.arg("--frozen");
-    if !rocm {
-        for extra in &extras {
-            sync.args(["--extra", extra]);
-        }
+    for extra in &extras {
+        // ROCm provides its own vLLM and Torch wheels. Never resolve the CUDA
+        // Torch dependency from a standard extra over an AMD installation.
+        let name = match (rocm, *extra) {
+            (true, "yue2") => "yue2-rocm",
+            (true, "step10") => "step10",
+            (true, "step15") => "step15-rocm",
+            (true, _) => continue,
+            (false, name) => name,
+        };
+        sync.args(["--extra", name]);
     }
     let synced = run(&mut sync, &mut progress);
     if rocm {
@@ -573,21 +944,29 @@ pub fn ensure(mut progress: impl FnMut(&str)) -> Result<PathBuf> {
     } else {
         synced?;
     }
-    let python = interpreter(&environment(&root));
+    let python = interpreter(&venv_path);
     validate_python(&python, &directory, &extras)?;
     progress("Python environment verified.");
     // Only successful installs are reusable. A failed/interrupted setup is retried.
     fs::write(directory.join("ready"), REVISION)?;
+    if directory != revision {
+        let temporary = revision.join("active.tmp");
+        fs::write(
+            &temporary,
+            directory.file_name().unwrap().to_string_lossy().as_bytes(),
+        )?;
+        fs::rename(temporary, revision.join("active"))?;
+    }
     progress("Environment ready. Models will load when the service starts.");
     Ok(python)
 }
 
-/// Check an environment without loading a model or allocating GPU memory: the executor and
-/// its core dependencies import, and the packages of this platform's backends are installed.
-fn validate_python(python: &Path, directory: &Path, extras: &[&str]) -> Result<()> {
+/// Probe package metadata only. Use explicit exits so Python -O cannot
+/// disable the checks when an external environment is reused.
+fn backend_check(extras: &[&str]) -> String {
     let mut packages = Vec::new();
     if extras.contains(&"mlx") {
-        packages.extend(["mlx", "mlx_lm", "mlx_dspark"]);
+        packages.extend(["mlx", "mlx_lm", "mlx_dspark", "pypinyin", "tiktoken"]);
     }
     if extras.contains(&"pytorch") || extras.contains(&"vllm") {
         packages.push("torch");
@@ -595,10 +974,35 @@ fn validate_python(python: &Path, directory: &Path, extras: &[&str]) -> Result<(
     if extras.contains(&"vllm") {
         packages.push("vllm");
     }
+    if extras.contains(&"step15") {
+        packages.extend(["torch", "diffusers"]);
+    }
+    if extras.contains(&"step10") {
+        packages.push("pypinyin");
+    }
+    if extras.contains(&"yue2") {
+        packages.extend(["torch", "tiktoken"]);
+    }
+    let version_check = if extras.contains(&"step15") {
+        "if version('diffusers') != '0.43.0': raise SystemExit('Incompatible Diffusers')"
+    } else {
+        ""
+    };
+    format!(
+        "from importlib.util import find_spec\n\
+         from importlib.metadata import version\n\
+         missing = [name for name in {packages:?} if find_spec(name) is None]\n\
+         if missing: raise SystemExit('missing backend packages: ' + ', '.join(missing))\n\
+         {version_check}"
+    )
+}
+
+/// Check an environment without loading a model or allocating GPU memory: the executor and
+/// its core dependencies import, and the packages of this platform's backends are installed.
+fn validate_python(python: &Path, directory: &Path, extras: &[&str]) -> Result<()> {
     let code = format!(
-        "import acemusic.engine, numpy, scipy, soundfile, transformers, importlib.util\n\
-         missing = [name for name in {packages:?} if importlib.util.find_spec(name) is None]\n\
-         assert not missing, 'missing backend packages: ' + ', '.join(missing)"
+        "import acemusic.engine, numpy, scipy, soundfile, transformers\n{}",
+        backend_check(extras)
     );
     let mut check = Command::new(python);
     isolate(&mut check);
@@ -619,6 +1023,81 @@ fn validate_python(python: &Path, directory: &Path, extras: &[&str]) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn changes(appdir: &str, variables: &[(&str, &str)]) -> Vec<(String, Option<String>)> {
+        outside_appimage(
+            appdir,
+            variables
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string())),
+        )
+    }
+
+    #[test]
+    fn children_of_an_appimage_get_the_system_environment() {
+        let appdir = "/tmp/.mount_ACE_Mu1x2y3/";
+        let found = changes(
+            appdir,
+            &[
+                ("LD_LIBRARY_PATH", "/tmp/.mount_ACE_Mu1x2y3/usr/lib:"),
+                (
+                    "PATH",
+                    "/tmp/.mount_ACE_Mu1x2y3/usr/bin:/usr/local/bin:/usr/bin",
+                ),
+                (
+                    "XDG_DATA_DIRS",
+                    "/tmp/.mount_ACE_Mu1x2y3/usr/share:/usr/share::/usr/local/share",
+                ),
+                (
+                    "GDK_PIXBUF_MODULE_FILE",
+                    "/tmp/.mount_ACE_Mu1x2y3/usr/lib/gdk-pixbuf/loaders.cache",
+                ),
+                ("GST_PLUGIN_SYSTEM_PATH", "/tmp/.mount_ACE_Mu1x2y3"),
+                ("APPDIR", "/tmp/.mount_ACE_Mu1x2y3"),
+                ("APPIMAGE", "/home/user/ACE Music.AppImage"),
+                ("ARGV0", "./ACE Music.AppImage"),
+                ("OWD", "/home/user"),
+                // Untouched: nothing inside the mount, or only a name that starts alike.
+                ("HOME", "/home/user"),
+                ("OTHER", "/tmp/.mount_ACE_Mu1x2y3-other/lib"),
+                ("GDK_BACKEND", "x11"),
+            ],
+        );
+        let expected = [
+            ("LD_LIBRARY_PATH", None),
+            ("PATH", Some("/usr/local/bin:/usr/bin")),
+            ("XDG_DATA_DIRS", Some("/usr/share:/usr/local/share")),
+            ("GDK_PIXBUF_MODULE_FILE", None),
+            ("GST_PLUGIN_SYSTEM_PATH", None),
+            ("APPDIR", None),
+            ("APPIMAGE", None),
+            ("ARGV0", None),
+            ("OWD", None),
+        ]
+        .map(|(key, value)| (key.to_string(), value.map(str::to_string)));
+        assert_eq!(found, expected);
+    }
+
+    #[test]
+    fn the_original_library_path_stays_for_children() {
+        let found = changes(
+            "/tmp/.mount_x",
+            &[("LD_LIBRARY_PATH", "/tmp/.mount_x/usr/lib:/opt/cuda/lib64")],
+        );
+        assert_eq!(
+            found,
+            [(
+                "LD_LIBRARY_PATH".to_string(),
+                Some("/opt/cuda/lib64".to_string())
+            )]
+        );
+    }
+
+    #[test]
+    fn nothing_changes_without_a_mount_folder() {
+        assert!(changes("", &[("PATH", "/usr/bin")]).is_empty());
+        assert!(changes("/", &[("PATH", "/usr/bin")]).is_empty());
+    }
 
     #[test]
     fn a_uv_older_than_the_lock_file_needs_is_not_used() {
@@ -695,6 +1174,64 @@ mod tests {
     }
 
     #[test]
+    fn selections_do_not_leak_across_models() {
+        use serde_json::json;
+        let saved = json!({"model": "ace-step-1.5"});
+        for (cli, executor) in [
+            (
+                json!({"backend":"pytorch", "lm-backend":"transformers"}),
+                Profile::Step15,
+            ),
+            (json!({"model":"ace-step-1.0"}), Profile::Step10.preferred()),
+            (json!({"model":"yue2", "audio-device":"cpu"}), Profile::Yue2),
+            (json!({"lm-backend":"vllm"}), Profile::Step15Vllm),
+            (json!({"model":"flash"}), Profile::Flash),
+            (json!({"commands":"custom"}), Profile::Flash),
+            (json!({"model":"yue2"}), Profile::Yue2.preferred()),
+        ] {
+            assert_eq!(Launch::resolve(&cli, &saved).executor, executor);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sharing_the_base_python_does_not_merge_venvs() {
+        use std::os::unix::fs::symlink;
+        let root = env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let first = root.join("a/python");
+        let second = root.join("b/python");
+        for path in [&first, &second] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            symlink(env::current_exe().unwrap(), path).unwrap();
+        }
+        assert!(!same_interpreter(&first, &second));
+        assert!(same_interpreter(&first, &root.join("b/../a/python")));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn step15_reuses_only_a_verified_vllm_environment_and_prefers_its_own() {
+        let root = env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let prepare = |profile: Profile, revision: &str| {
+            let base = profile.base(&root);
+            let python = interpreter(&environment(&base));
+            fs::create_dir_all(python.parent().unwrap()).unwrap();
+            fs::write(&python, b"fixture").unwrap();
+            fs::write(base.join(REVISION).join("ready"), revision).unwrap();
+            python
+        };
+        prepare(Profile::Step15Vllm, "outdated");
+        assert_eq!(Profile::Step15.managed_at(&root), None);
+        let vllm = prepare(Profile::Step15Vllm, REVISION);
+        assert_eq!(Profile::Step15.managed_at(&root).as_ref(), Some(&vllm));
+        assert_eq!(Profile::Yue2.managed_at(&root), None);
+        let step = prepare(Profile::Step15, REVISION);
+        assert_eq!(Profile::Step15.managed_at(&root), Some(step));
+        assert_eq!(Profile::Step15Vllm.managed_at(&root), Some(vllm));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn readiness_requires_both_verified_marker_and_interpreter() {
         let root = env::temp_dir().join(format!("acemusic-runtime-{}", uuid::Uuid::new_v4()));
         let python = interpreter(&environment(&root));
@@ -707,6 +1244,47 @@ mod tests {
         assert_eq!(ready_at(&root), Some(python.clone()));
         fs::remove_file(python).unwrap();
         assert!(ready_at(&root).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_ready_managed_runtime_beats_an_inherited_conda_environment() {
+        // Issue #65: `service start` from a conda-activated shell resolved the
+        // conda base interpreter, which has no `acemusic` package, instead of
+        // the ready managed runtime.
+        let ready = PathBuf::from("/runtime/venv/Scripts/python.exe");
+        let conda = PathBuf::from("/miniconda3/python.exe");
+        assert_eq!(
+            choose_python(None, Some(ready.clone()), Some(conda.clone())),
+            Some(ready)
+        );
+        // The checkout's own environment still runs the checkout's code, and an
+        // activated environment remains the fallback before any download.
+        let venv = PathBuf::from("/checkout/.venv/Scripts/python.exe");
+        assert_eq!(
+            choose_python(
+                Some(venv.clone()),
+                Some(PathBuf::from("/runtime/venv/Scripts/python.exe")),
+                Some(conda.clone())
+            ),
+            Some(venv)
+        );
+        assert_eq!(choose_python(None, None, Some(conda.clone())), Some(conda));
+        assert_eq!(choose_python(None, None, None), None);
+    }
+
+    #[test]
+    fn only_a_real_source_tree_counts_as_a_checkout() {
+        let root = env::temp_dir().join(format!("acemusic-checkout-{}", uuid::Uuid::new_v4()));
+        let nested = root.join("a/b");
+        fs::create_dir_all(root.join("acemusic")).unwrap();
+        fs::create_dir_all(&nested).unwrap();
+        // A data folder named `acemusic` is not a checkout.
+        assert_eq!(checkout_root_from(&nested), None);
+        fs::write(root.join("acemusic/engine.py"), "").unwrap();
+        assert_eq!(checkout_root_from(&nested), None);
+        fs::write(root.join("pyproject.toml"), "").unwrap();
+        assert_eq!(checkout_root_from(&nested), Some(root.clone()));
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -24,6 +24,7 @@
 | `GET /api/startup` | `models`(이름/경로/백엔드별 최신 로더 상태), `models_root`, `warmup`(구성 요소별 워커 누적 실행 시간(초)과 상태), `hardware`(장치/플랫폼, GPU별 메모리 종류와 전체/사용 가능한 바이트 수. null 필드는 정보를 얻을 수 없다는 뜻이며, Apple의 사용 가능한 메모리는 시작 시 측정한 추정치입니다), `readiness`, `seconds`(보고된 로드 및 예열 소요 시간으로, 준비가 완료되면 최종 값이 됩니다). 모델 상태에는 `name`, `path`, `backend`, `status` (`loading`, `loaded`, `failed`)가 포함되며, 완료 시 측정한 `seconds`, 실패 시 `error`가 포함됩니다. 목록이 비어 있으면 아직 로더 측정값이 도착하지 않은 상태입니다. |
 | `GET /api/service/config` | 읽기 전용 실행 옵션(문자열 값), 최종 확정된 모델/오디오 디렉터리, 사용 가능한 런타임 백엔드/장치/정밀도입니다. 기존 서비스를 재사용할 때 명시적으로 지정한 `service start` 옵션을 확인하는 데 사용합니다. 응답에서 생략된 값은 확인할 수 없습니다. |
 | `POST /api/shutdown` `{}` | 서비스의 정상 종료를 요청합니다(202, `{"shutting_down":true}`). 새 생성 요청의 접수를 중지하고 Ctrl-C와 같은 실행기/워커 정리 작업을 수행합니다. 요청이 수락되어도 종료가 완료된 것은 아닙니다. 이후 설정 저장 요청은 거부하여 종료 과정이 재시작으로 바뀌지 않도록 합니다. |
+| `GET /api/models/installed` | 현재 모델 폴더를 로컬에서 확인합니다. `flash`, `step10`, `yue2`는 사용 가능 여부를 나타냅니다. `step15`는 설치된 `[LM, DiT, VAE]` 조합을 반환합니다. |
 | `GET /api/settings` | `models`, `audio`: 사용 중인 폴더 |
 | `POST /api/settings` `{"models": DIR, "audio": DIR, "launch": {...}}` | 폴더를 저장하고 해당 폴더를 사용하도록 서비스를 재시작합니다(202). `launch`는 선택 사항이며, 생략하면 저장된 실행 설정을 유지합니다. GPU에 맞춰 선택한 구성을 사용하려면 `{"mode": "auto"}`를, 직접 설정하려면 `{"mode": "manual", ...}`에 `precision`, `staged`, `low_vram`, `split_vocab`, `decoder_half` 중 필요한 필드를 지정합니다. 알 수 없는 필드나 잘못된 자료형은 거부합니다. `GET /api/launch`는 권장 구성과 실제 적용된 구성을 반환합니다. |
 | `GET /api/desktop` | `close_to_tray`: 데스크톱 창을 닫을 때의 동작 |
@@ -65,7 +66,8 @@
 | `seed` | 정수입니다. 생략하거나 음수이면 무작위로 시드를 정합니다. |
 | `abc` | `true`: 음악을 생성하기 전에 악보를 작성합니다. |
 | `music` | `false`: 악보만 생성합니다. |
-| `score` | 새로 작성하는 대신 따를 ABC 악보입니다(커버). `abc`를 설정하며, 악보의 템포, 조성, 박자를 계획에 반영합니다. |
+| `score` | Flash와 YuE2에서 사용할 ABC 악보입니다. Flash는 템포, 조성, 박자를 계획에 반영합니다 |
+| `reference_id` | ACE-Step 1.5 전용입니다. 오디오가 있는 완성된 곡의 전체 ID입니다 |
 | `bpm`, `keyscale`, `timesignature` | 계획의 해당 값을 덮어씁니다(`keyscale`은 `B♭ major` 같은 값이며, `timesignature`는 마디당 박 수입니다). |
 | `streaming` | `false`: 마지막에 오디오를 한 번에 렌더링합니다. |
 | `batch` | 생성할 곡 수입니다. 시드는 `seed`, `seed+1`, … 순으로 사용합니다. |
@@ -113,7 +115,7 @@
 
 | 요청 | 응답 |
 | --- | --- |
-| `GET /api/sessions?q=&offset=&workspace=&playlist=&sort=newest` | `{"sessions": [20 rows], "more"}`. 각 행에는 `id`, `title`, `caption`, `status`, `seconds`, `updated`, `seed`, `rating`, `workspace`가 있습니다. |
+| `GET /api/sessions?q=&offset=&workspace=&playlist=&sort=newest` | `{"sessions": [20 rows], "more"}`. 각 행에는 `id`, `title`, `caption`, `status`, `seconds`, `updated`, `seed`, `rating`, `workspace`가 있습니다. `source=1`을 추가하면 각 행에 `source`가 포함됩니다. 업로드한 오디오는 파일 이름 없이 `{"upload": true}`를 반환합니다. 생성한 곡은 `model`과 저장된 `step_lm`, `step_dit`, `step_vae` 값을 반환합니다. |
 | `POST /api/library/upload`(본문: 오디오 파일, 헤더: `X-Filename`, `X-Workspace`, URL 인코딩) | 오디오만 있는 새 곡입니다. 제목, 설명, 가사는 파일 태그에서 가져옵니다. |
 | `GET /api/library` | 워크스페이스와 플레이리스트 |
 | `POST /api/library` `{"action": …}` | `create_workspace` / `create_playlist` `{name}`, `rename_…` `{id, name}`, `delete_…` `{id}`, `add_song` / `remove_song` `{id, song}` |
@@ -132,4 +134,4 @@
 | `GET /api/cover` | SheetSage2: `ready`, `folder`, `device`, `error` |
 | `POST /api/cover/setup` `{"folder": DIR}` | SheetSage2 폴더(`SheetSage2/`, `MERT-v2-FullSong/`, `.venv/`)를 확인하고 정상 작동하면 저장합니다. |
 
-커버는 `POST /api/sessions`에 다른 곡의 악보를 `score`로, 해당 곡의 길이를 `duration`으로 전달하여 생성합니다.
+먼저 `GET /api/info`를 확인하세요. ACE-Step 1.5는 `POST /api/sessions`에 `reference_id`를 전달하고 `score`와 `abc`를 생략합니다. 길이는 녹음에서 가져옵니다. Flash와 YuE2는 `score`와 `duration`을 전달합니다. YuE2는 최대 360초의 정수를 사용합니다. ACE-Step 1.0은 커버를 지원하지 않습니다.

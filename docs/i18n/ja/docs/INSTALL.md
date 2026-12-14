@@ -45,7 +45,7 @@ irm https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/latest/download/ins
 
 続いて `acemusic run "Warm jazz piano" -o piano.flac` を実行します。スクリプトの実体は [install.sh](../../../../src/tools/install.sh) と [install.ps1](../../../../src/tools/install.ps1) です。ダウンロードしたファイルを公開済みのチェックサムと照合し、PATH やシェルの起動ファイルは変更しません。
 
-デスクトップクライアントは `src/desktop/` にあり、既存のWeb ページを再利用します。CLI とデスクトップは、1 つの Rust サービスと、uv で管理する 1 つの Python 環境を共有します。ネイティブ版のインストール、初回起動、対応プラットフォーム、開発用ビルドについては、[デスクトップと環境のセットアップ](desktop.md) を参照してください。
+デスクトップクライアントは `src/desktop/` にあり、既存のWeb ページを再利用します。CLI とデスクトップは、1 つの Rust サービスと、uv で管理する複数の Python 環境を共有します。ネイティブ版のインストール、初回起動、対応プラットフォーム、開発用ビルドについては、[デスクトップと環境のセットアップ](desktop.md) を参照してください。
 
 以下は、ソースから開発する場合の手順です。
 
@@ -146,9 +146,59 @@ powershell -ExecutionPolicy Bypass -File src/tools/install.ps1 -Rollback
 
 ## モデル
 
+Apple シリコンでは Flash、ACE-Step 1.0、1.5、YuE2 が同じ MLX 環境を使います。ソースからは `--extra mlx` で導入できます。以下のモデル別 Torch 依存関係は PyTorch 用です。元の重みをそのまま使えるので変換や再取得は不要です。SheetSage2 は専用環境で動作します。
+
+MLX の自動設定では ACE-Step 1.5 の 0.6B LM は 8 ビット、24 GiB 未満では 1.5 を段階的に実行します。4B LM と YuE2 はメモリが 16 GiB 以上なら 8 ビット、それ未満では 4 ビットを使います。メモリの基準は目安です。起動時に `--bits 4`、`--bits 8`、`--bits 16` で指定できます。音声モデルとファイルは変更しません。ACE-Step 1.0 は音楽 LM を使いません。`--backend pytorch` で PyTorch を指定できます。Linux の NVIDIA 環境では空き VRAM が 24 GiB 以上でデバイスや段階読み込みを指定しない場合、1.5 は導入済みの vLLM 環境を自動選択できます。それ以外の PyTorch 環境では Transformers が既定です。C++ と GGUF は Flash 専用です。
+
 すべてのバックエンドは、共通のモデルディレクトリを読み込みます。保存済みの設定があればその場所を使い、なければソースのチェックアウトでは `models/`、パッケージ版では `~/.local/share/acemusic/models/` を使います。`--models` で上書きできます。Web ページのフォルダー設定からも変更できます。
 
 モデルの組み合わせと LM の精度を明示的に選ぶには、曲の生成を実行する前にサービスを起動します。
+
+Flash の既定は midpoint 16 ステップです。カバーの採譜にはセットアップで SheetSage2 と MERT を選ぶか、次のコマンドを実行します。
+
+```sh
+acemusic download --sheetsage2
+acemusic setup --sheetsage2
+```
+
+YuE2 は曲全体の生成後に再生できます。メロディーとコード、メロディーのみ、ABC なしの直接生成を選べます。テンポ、調、拍子は説明欄に入力してください。
+
+```sh
+acemusic setup --model yue2
+acemusic service start --model yue2
+```
+
+[YuE2 の重み](https://github.com/multimodal-art-projection/YuE/blob/main/MODEL_LICENSE)には CC BY-NC 4.0 と個人クリエイター向けの追加許諾が適用されます。PyTorch をソースから使う場合は同期コマンドに `--extra yue2` を追加します。専用の PyTorch を導入済みならそのまま使い、必要に応じて tiktoken だけ追加します。SheetSage2 は専用の Python 3.11 環境を使います。
+
+**ACE-Step 1.5（オプション）**
+
+デスクトップの Setup で ACE-Step 1.5 を単独または Flash と一緒にインストールできます。既定は 4B LM、4B（XL）SFT DiT、共有テキストエンコーダー、公式 VAE で、約 18.58 GiB です。
+
+コミュニティ版 [ScragVAE](https://huggingface.co/scragnog/Ace-Step-1.5-ScragVAE) は Setup で選べます。CLI では `setup` と `service start` の両方に `--step-vae scragvae` を追加します。両方を別フォルダーに保存でき、設定または `--step-vae official` で公式版に戻せます。
+
+Setup は Hugging Face から選択した重みを取得し、PyTorch では 1.5 の全構成で共用する専用環境を用意します。各環境は uv キャッシュを共有します。手動指定の Python は確認のみで変更しません。PyTorch をソースから使う場合は `--extra step15` を追加します。次のコマンドで容量の確認、インストール、起動ができます。
+
+```sh
+acemusic download --model ace-step-1.5 --dry-run --json
+acemusic setup --model ace-step-1.5
+acemusic service start --model ace-step-1.5
+```
+
+小型 LM は `--step-lm 0.6B` です。インストール時には `--step-dit` を繰り返して `turbo`、`sft`、`xl-turbo`、`xl-sft` を選べます。一度に使える DiT は 1 つです。Turbo はガイダンスなしの 8 ステップ、SFT は強度 7 の 50 ステップです。LM の CFG はオフです。長さは 10～600 秒の整数で、空欄の場合は LM が決めます。ABC 楽譜の出力と途中からの再生成には Flash を使います。
+
+カバーを作るにはライブラリの曲を参照曲の欄へドラッグするか、`acemusic run "jazz" --cover song.wav` を実行します。ACE-Step 1.5 は原曲を 5 Hz の音楽コードに変換するため、LM と採譜は不要です。Flash と YuE2 は原曲の ABC 楽譜を使います。楽譜がない場合はセットアップで SheetSage2 を追加して採譜できます。ACE-Step 1.0 はカバーに対応していません。
+
+ACE-Step 1.5 は作成画面でストリーミングを有効にできます。CLI の既定はストリーミングです。一括生成には `--whole-song` を使います。短い曲は一度に届くことがあります。1.5 の `--staged` ではすべての音楽コードを生成してから DiT を読み込みます。
+
+**ACE-Step 1.0（オプション）**
+
+Setup で選択します。設定から追加もできます。約 7.71 GiB の重みを使います。PyTorch の専用環境をソースから導入するには `--extra step15 --extra step10` を追加します。音楽 LM は使わず、テキストエンコーダーと DiT で 10～240 秒の曲を一括生成します。歌詞処理は簡略化され、中国語は声調付きピンインに変換します。
+
+```sh
+acemusic download --model ace-step-1.0 --dry-run --json
+acemusic setup --model ace-step-1.0
+acemusic service start --model ace-step-1.0
+```
 
 ```sh
 acemusic service start --models /path/to/models --backend mlx --bits 4
@@ -162,6 +212,10 @@ MLX と PyTorch/vLLM では、`--target`、`--drafter`、`--dit`、`--decoder` �
 | `drafter/` | 言語モデルを高速化する DSpark ドラフトモデル |
 | `dit/` | DiT とそのテキストトークナイザー |
 | `decoder/` | オーディオデコーダー |
+| `step10/` | ACE-Step 1.0 UMT5, DiT, MusicDCAE, vocoder |
+| `step15/` | ACE-Step 1.5 LM, DiT, Qwen3-Embedding, VAE |
+| `yue2/`, `yue2/vae/` | YuE2 オーディオモデル、トークナイザー、検証済みの推論コード |
+| `sheetsage2/` | オプションの採譜モデルと環境 |
 | `gguf/` | C++ バックエンド用に変換したファイル |
 
 Apple siliconでは、MLX が `drafter/` の完全なモデルを使います。NVIDIA では、デフォルトの vLLM 構成は言語モデルだけで曲を生成します。オプションの推測デコードを有効にするには、`acemusic setup --with-drafter` を実行してください。セットアップは、完全なドラフトモデルから音楽用の語彙をローカルで準備し、次回サービスが自動起動するときに、対応する言語モデルで使えるようにします。検証済みのリリースでは、対象の言語モデルの精度に対応する BF16 ドラフトモデルを `drafter/` に用意しています。

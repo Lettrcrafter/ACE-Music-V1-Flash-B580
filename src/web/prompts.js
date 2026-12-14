@@ -9,7 +9,7 @@ import {language as uiLanguage, t} from "/i18n.js";
 const $ = (id) => document.getElementById(id);
 const FILTERS = "prompt-filters";
 let examples = [], mine = [];
-let filters = {source:"examples", language:"", family:"", query:""};
+let filters = {source:"examples", collection:"", language:"", family:"", query:""};
 let previous = null;
 
 // Benchmark song labels use the same genre metadata as the prompt library.
@@ -27,12 +27,17 @@ function languageName(code) {
   try { return new Intl.DisplayNames([uiLanguage],{type:"language"}).of(code)||code; } catch { return code; }
 }
 
+function collectionRows() {
+  if(filters.source==="mine") return mine;
+  return filters.collection ? examples.filter(row=>row.collection===filters.collection) : examples;
+}
+
 function pool() {
-  const rows = filters.source==="mine" ? mine : examples;
+  const rows = collectionRows();
   const query = filters.query.trim().toLowerCase();
   return rows.filter((row)=>(!filters.language||row.language===filters.language)
     && (!filters.family||row.family===filters.family||row.style===filters.family)
-    && (!query||[row.name,row.caption,row.lyrics,row.style,row.family].some((v)=>String(v||"").toLowerCase().includes(query))));
+    && (!query||[row.name,row.caption,row.lyrics,row.style,row.family,row.collection].some((v)=>String(v||"").toLowerCase().includes(query))));
 }
 
 function fill(row) {
@@ -45,7 +50,7 @@ function fill(row) {
 
 export function randomPrompt() {
   let rows=pool();
-  if(!rows.length) rows=examples;           // nothing matches: fall back to every example
+  if(!rows.length) rows=collectionRows();
   if(!rows.length) return;
   const choices=rows.length>1?rows.filter((row)=>row.id!==previous):rows;
   fill(choices[Math.floor(Math.random()*choices.length)]);
@@ -53,7 +58,7 @@ export function randomPrompt() {
 
 // Language and style options of the current source, most common first.
 function options(select, key, label, name=(v)=>v) {
-  const rows = filters.source==="mine" ? mine : examples;
+  const rows = key==="collection" ? examples : collectionRows();
   const counts=new Map();
   for(const row of rows) if(row[key]) counts.set(row[key],(counts.get(row[key])||0)+1);
   const current=filters[key];
@@ -72,6 +77,7 @@ function card(row) {
   const open=document.createElement("button");
   open.type="button"; open.className="prompt-open"; open.setAttribute("aria-expanded","false");
   const tags=document.createElement("span"); tags.className="prompt-tags";
+  if(row.collection) tags.append(tag(row.collection));
   if(row.style||row.family) tags.append(tag(row.style||row.family));
   if(row.language) tags.append(tag(languageName(row.language)));
   const text=document.createElement("span"); text.className="prompt-caption"; text.textContent=row.caption;
@@ -123,6 +129,9 @@ function editor(row) {
 }
 
 function render() {
+  const collection=$("prompt-collection");
+  collection.hidden=filters.source==="mine";
+  if(!collection.hidden) options(collection,"collection","prompts.all_sources");
   options($("prompt-language"),"language","prompts.all_languages",languageName);
   options($("prompt-family"),"family","prompts.all_styles");
   for(const button of document.querySelectorAll("#prompt-source button"))
@@ -163,12 +172,21 @@ export async function savePrompt(values, button) {
 
 export function setupPrompts() {
   filters={...filters,...(stored()||{})};
-  fetch("/examples.json").then((reply)=>reply.json()).then((rows)=>{ examples=rows; }).catch(()=>{});
+  // Keep the original benchmark IDs and the CLI's 200 examples unchanged.
+  const ready=Promise.all(["/examples.json","/step-examples.json","/wsb.json"].map(async path=>{
+    try {
+      const reply=await fetch(path);
+      return reply.ok ? await reply.json() : [];
+    } catch { return []; }
+  })).then(groups=>{
+    examples=groups.flat().map(row=>({collection:"Flash",...row}));
+    if(!examples.some(row=>row.collection===filters.collection)) filters.collection="";
+  });
   load();
-  $("random").onclick=randomPrompt;
+  $("random").onclick=async()=>{ await ready; randomPrompt(); };
   $("prompt-random").onclick=()=>{ randomPrompt(); $("prompt-library").close(); };
   $("prompts-open").onclick=async()=>{
-    await load();
+    await Promise.all([ready,load()]);
     $("prompt-query").value=filters.query;
     render();
     $("prompt-library").showModal();
@@ -178,6 +196,7 @@ export function setupPrompts() {
   for(const button of document.querySelectorAll("#prompt-source button"))
     button.onclick=()=>{ filters.source=button.dataset.source; filters.language=filters.family=""; render(); };
   $("prompt-language").onchange=(event)=>{ filters.language=event.target.value; render(); };
+  $("prompt-collection").onchange=(event)=>{ filters.collection=event.target.value; render(); };
   $("prompt-family").onchange=(event)=>{ filters.family=event.target.value; render(); };
   $("prompt-query").oninput=(event)=>{ filters.query=event.target.value; render(); };
   $("prompt-save").onclick=()=>savePrompt({caption:$("form").elements.caption.value,lyrics:$("form").elements.lyrics.value},$("prompt-save"));

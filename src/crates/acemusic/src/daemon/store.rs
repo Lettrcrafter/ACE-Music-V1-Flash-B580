@@ -108,6 +108,8 @@ pub struct Store {
     order: Vec<String>,
     next_order: u64,
     sequences: HashMap<String, u64>,
+    // Live counters are not checkpoints. Keep only the latest reading per running job.
+    progress: HashMap<String, Value>,
 }
 
 /// JSON files are written to a temporary file and then renamed into place.
@@ -120,7 +122,7 @@ pub(super) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
     })
 }
 
-pub(super) fn write_atomic(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
     let temporary = path.with_extension(format!("{}.tmp", super::new_id()));
     let result = (|| {
         let mut file = OpenOptions::new()
@@ -191,6 +193,7 @@ impl Store {
             order,
             next_order,
             sequences: HashMap::new(),
+            progress: HashMap::new(),
         })
     }
 
@@ -215,6 +218,7 @@ impl Store {
     fn forget(&mut self, id: &str) {
         self.jobs.remove(id);
         self.sequences.remove(id);
+        self.progress.remove(id);
         self.order.retain(|key| key != id);
     }
 
@@ -315,6 +319,9 @@ impl Store {
             self.next_order += 1;
             self.order.push(job.id.clone());
         }
+        if !matches!(job.status.as_str(), "running" | "pausing" | "paused") {
+            self.progress.remove(&job.id);
+        }
         self.jobs.insert(job.id.clone(), saved);
         Ok(())
     }
@@ -355,6 +362,10 @@ impl Store {
             vec![json!({"event":"status", "status":job.public_status(), "samples":job.samples})]
         };
         self.save(job, events)
+    }
+
+    pub fn progress(&self, id: &str) -> Option<&Value> {
+        self.progress.get(id)
     }
 
     pub fn events(&self, id: &str, since: u64) -> Result<Vec<Value>> {
@@ -434,6 +445,13 @@ impl Store {
             }
             "progress" => {
                 let event = fact["data"].clone();
+                if event["event"] == "generation_progress" {
+                    // Advance the validated engine sequence, but skip the event log
+                    // and its fsync. Replaying old percentages would mislead listeners.
+                    self.jobs.get_mut(id).context("Missing session")?.job = job;
+                    self.progress.insert(id.to_owned(), event);
+                    return Ok(true);
+                }
                 if event["event"] == "audio" {
                     let start = event["start"].as_u64().unwrap_or(u64::MAX);
                     let end = event["end"].as_u64().unwrap_or(0);
@@ -441,6 +459,7 @@ impl Store {
                         bail!("Invalid committed audio range");
                     }
                     job.samples = end;
+                    self.progress.remove(id);
                 }
                 events.push(event);
             }
@@ -556,6 +575,33 @@ mod tests {
             engine_seq: 0,
             reserved: false,
         }
+    }
+
+    #[test]
+    fn progress_is_live_and_does_not_advance_the_event_cursor() -> Result<()> {
+        let directory = TestDirectory::new();
+        let mut store = Store::open(&directory.0)?;
+        let job = job();
+        store.save(&job, vec![])?;
+        let mut fact = json!({"job":job.id,"attempt":job.attempt,"sequence":1,"kind":"started"});
+        assert!(store.fact(&fact)?);
+        fact["kind"] = json!("progress");
+        for seq in 2..=3 {
+            fact["sequence"] = json!(seq);
+            fact["data"] =
+                json!({"event":"generation_progress","stage":"dit","current":seq-1,"total":8});
+            assert!(store.fact(&fact)?);
+            assert!(!store.fact(&fact)?);
+        }
+        assert_eq!(store.progress(&job.id), Some(&fact["data"]));
+        assert!(store.events(&job.id, 1)?.is_empty());
+        assert!(Store::open(&directory.0)?.progress(&job.id).is_none());
+        fact["sequence"] = json!(4);
+        fact["data"] = json!({"event":"audio","start":0,"end":48000});
+        assert!(store.fact(&fact)?);
+        assert!(store.progress(&job.id).is_none());
+        assert_eq!(store.events(&job.id, 1)?[0]["seq"], 2);
+        Ok(())
     }
 
     #[test]

@@ -107,6 +107,8 @@ acemusic retake SONG_ID --at 30 --seed 43 -o variation.flac --json
 
 ## 업로드한 곡의 커버 만들기 또는 ABC 악보 따라 생성하기
 
+ACE-Step 1.5에서는 `--cover SONG_OR_FILE`로 원곡에서 5 Hz 음악 코드를 추출합니다. LM과 채보가 필요 없습니다. ACE-Step 1.0은 커버를 지원하지 않습니다. Flash와 YuE2에는 ABC 악보가 없으면 SheetSage2를 설치하세요. 다음은 Flash 예시입니다.
+
 ```sh
 acemusic sheetsage2 --json
 acemusic upload original.flac --json

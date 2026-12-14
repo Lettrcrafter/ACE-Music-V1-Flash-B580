@@ -59,7 +59,7 @@ class SessionTests(unittest.TestCase):
 
     def test_dit_sampling_controls(self):
         options = validate_options({"caption": "piano"})
-        self.assertEqual((options["sampler"], options["steps"], options["cfg_scale"]), ("ab3", 15, 1.0))
+        self.assertEqual((options["sampler"], options["steps"], options["cfg_scale"]), ("midpoint", 16, 1.0))
         options = validate_options({"caption": "piano", "sampler": "euler", "steps": "23", "cfg_scale": "2.5"})
         self.assertEqual((options["steps"], options["cfg_scale"]), (23, 2.5))
         with self.assertRaises(ValueError):
@@ -346,6 +346,26 @@ class SessionTests(unittest.TestCase):
         pipeline.restart_exited()
         self.assertEqual((pipeline.workers, started), ({"lm": alive}, ["dit", "decoder"]))
         dead.detach.assert_called_once()
+
+    def test_failed_prefetch_drains_the_language_model_and_keeps_the_audio_error(self):
+        lm, dit = Mock(), Mock()
+        lm.process.poll.return_value = dit.process.poll.return_value = None
+        packets, reader = Queue(), Mock()
+        packets.put({"event": "result", "status": "paused"})
+        lm.stream.return_value = packets, reader
+        dit.call.side_effect = RuntimeError("audio prefetch failed")
+        pipeline = Pipeline.__new__(Pipeline)
+        pipeline.workers = {"lm": lm, "dit": dit}
+
+        with TemporaryDirectory() as path:
+            session = Session(Path(path), validate_options({"caption": "piano"}))
+            session.options["profile_timing"] = True
+            pipeline.run(session)
+            self.assertEqual(session.status, "failed")
+            error = next(event for event in session.events if event["event"] == "error")
+            self.assertEqual((error["stage"], error["message"]), ("audio", "audio prefetch failed"))
+            self.assertTrue(packets.empty())
+            reader.join.assert_called_once()
 
     def test_pause_drains_pending_condition_reply(self):
         condition = {"caption": "piano"}

@@ -51,7 +51,108 @@ fn audio(command: Command) -> Command {
         )
 }
 
+fn model_options(command: Command, multiple: bool) -> Command {
+    use acemusic::addons::{STEP_DITS, STEP_LMS, STEP_MODEL};
+    let dit = text(
+        "step-dit",
+        if multiple {
+            "ACE-Step 1.5 DiT (default xl-sft). Repeat to install multiple weights"
+        } else {
+            "ACE-Step 1.5 DiT (default xl-sft)"
+        },
+    )
+    .value_parser(STEP_DITS);
+    command
+        .arg(
+            text("model", "Generation model (default flash)").value_parser([
+                "flash",
+                STEP_MODEL,
+                "yue2",
+                acemusic::addons::STEP10_MODEL,
+            ]),
+        )
+        .arg(text("step-lm", "ACE-Step 1.5 LM size (default 4B)").value_parser(STEP_LMS))
+        .arg(
+            text("step-vae", "ACE-Step 1.5 VAE (default official)")
+                .value_parser(acemusic::addons::STEP_VAES),
+        )
+        .arg(if multiple {
+            dit.action(ArgAction::Append)
+        } else {
+            dit
+        })
+}
+
+pub fn model_selection(
+    options: &ArgMatches,
+    saved: &serde_json::Value,
+) -> anyhow::Result<acemusic::addons::Addons> {
+    use acemusic::addons::{DEFAULT_DIT, DEFAULT_LM, STEP_MODEL, Step15};
+    let lm = options.get_one::<String>("step-lm");
+    let dits = options.get_many::<String>("step-dit");
+    let vae = options.get_one::<String>("step-vae");
+    let explicit = lm.is_some() || dits.is_some() || vae.is_some();
+    let model = options
+        .get_one::<String>("model")
+        .map(String::as_str)
+        .or(if explicit {
+            Some(STEP_MODEL)
+        } else {
+            saved["model"].as_str()
+        })
+        .unwrap_or("flash");
+    if model == "flash" && !explicit {
+        return Ok(Default::default());
+    }
+    if options.contains_id("precision") {
+        anyhow::bail!("LM precision only applies to Flash");
+    }
+    if options
+        .try_get_one::<String>("source")
+        .ok()
+        .flatten()
+        .is_some_and(|s| s == "modelscope")
+    {
+        anyhow::bail!(
+            "ACE-Step and YuE2 weights are available from Hugging Face. Use --source huggingface"
+        );
+    }
+    if model == acemusic::addons::STEP10_MODEL && !explicit {
+        return Ok(acemusic::addons::Addons {
+            step10: true,
+            ..Default::default()
+        });
+    }
+    if model == "yue2" && !explicit {
+        return Ok(acemusic::addons::Addons {
+            yue2: true,
+            ..Default::default()
+        });
+    }
+    if model != STEP_MODEL {
+        anyhow::bail!("ACE-Step options require --model {STEP_MODEL}");
+    }
+    let lm = lm
+        .map(String::as_str)
+        .or(saved["step_lm"].as_str())
+        .unwrap_or(DEFAULT_LM);
+    let dits = dits
+        .map(|v| v.map(String::as_str).collect::<Vec<_>>())
+        .unwrap_or_else(|| vec![saved["step_dit"].as_str().unwrap_or(DEFAULT_DIT)]);
+    Ok(acemusic::addons::Addons {
+        step: Some(
+            Step15::new(lm, &dits)?.with_vae(
+                vae.map(String::as_str)
+                    .or(saved["step_vae"].as_str())
+                    .unwrap_or(acemusic::addons::DEFAULT_VAE),
+            )?,
+        ),
+        ..Default::default()
+    })
+}
+
 fn service_options(command: Command) -> Command {
+    let command = model_options(command, false);
     let mut serve = command
         .after_help("Native Rust HTTP service, queue and library. Set ACEMUSIC_PYTHON to the existing model environment. Inference and hyperparameters remain in Python.")
         .arg(text("port", "Listen port; defaults to ACEMUSIC_HOST's, else the first free one from 23765").value_parser(value_parser!(u16)))
@@ -60,7 +161,7 @@ fn service_options(command: Command) -> Command {
             .value_parser(["mlx", "vllm", "transformers", "cpp", "nanovllm"]))
         .arg(text("loop-depth", "Recurrent-block passes per token: 1, 2 (default), or 3")
             .value_parser(value_parser!(u8).range(1..=3)))
-        .arg(text("bits", "LM precision: MLX, C++ and the captured-graph runtime default to 4; the captured-graph runtime follows a compressed-tensors checkpoint instead, when the model directory holds one; vLLM loads the compressed-tensors checkpoint of that width (--target, or MODELS/lm-int4 / lm-int8)").value_parser(["4", "8", "16"]))
+        .arg(text("bits", "LM precision. ACE-Step 1.5 and YuE2 on MLX automatically select 4 or 8 bits. Flash on MLX, C++ and the captured-graph runtime default to 4; the captured-graph runtime follows a compressed-tensors checkpoint instead, when the model directory holds one; vLLM loads the compressed-tensors checkpoint of that width (--target, or MODELS/lm-int4 / lm-int8)").value_parser(["4", "8", "16"]))
         .arg(text(
             "draft-text",
             "Draft proposals per round for text tokens; 0 disables drafting",
@@ -133,10 +234,14 @@ pub fn launch_options(options: &ArgMatches) -> anyhow::Result<serde_json::Value>
                 && std::path::Path::new(&value).components().count() > 1)
             {
                 let path = std::path::absolute(&value)?;
-                value = crate::service::canonical(&path)
-                    .unwrap_or(path)
-                    .to_string_lossy()
-                    .into_owned();
+                // Resolving a venv symlink would select the base Python.
+                value = if matches!(name, "ar-python" | "audio-python") {
+                    path
+                } else {
+                    crate::service::canonical(&path).unwrap_or(path)
+                }
+                .to_string_lossy()
+                .into_owned();
             }
             values.insert(name.into(), serde_json::Value::String(value));
         }
@@ -145,7 +250,11 @@ pub fn launch_options(options: &ArgMatches) -> anyhow::Result<serde_json::Value>
 }
 
 fn model_source(command: Command) -> Command {
-    command
+    model_options(command, true)
+        .arg(flag(
+            "sheetsage2",
+            "Include SheetSage2 and MERT for covers (non-commercial)",
+        ))
         .arg(text(
             "models",
             "Folder to download into; defaults to the saved models folder",
@@ -173,7 +282,7 @@ pub fn parser() -> Command {
             .arg(
                 text("upstream-port", "Proxy an existing loopback tunnel")
                     .value_parser(value_parser!(u16))
-                    .conflicts_with("loop-depth"),
+                    .conflicts_with_all(["loop-depth", "model", "step-lm", "step-dit", "step-vae"]),
             )
             .group(ArgGroup::new("service-mode").args(["commands", "upstream-port"]));
     let start = service_options(client(
@@ -248,10 +357,11 @@ pub fn parser() -> Command {
             .arg(text("mode", "Comma-separated audio modes: stream,whole").conflicts_with_all(["list","show","full"]))
             .arg(text("concurrency", "Comma-separated AR levels: 1,2,4").conflicts_with_all(["list","show","full"]))
             .arg(flag("full", "Compare precisions, streaming and AR concurrency on that backend").conflicts_with_all(["show","list"]))
-            .arg(flag("list", "List saved performance reports").conflicts_with_all(["show","output","compare"]))
+            .arg(flag("list", "List saved performance reports").conflicts_with_all(["show","output","save","compare"]))
             .arg(text("show", "Read a report by ID, 'latest', or the bundled 'reference'"))
             .arg(text("compare", "Compare the resulting report with a saved report ID"))
-            .arg(text("output", "Write the complete report as Markdown (.md) or JSON").short('o')))
+            .arg(text("output", "Write the complete report as Markdown (.md) or JSON").short('o'))
+            .arg(text("save", "Also write the complete report as JSON to this file, replaced atomically")))
         .subcommand(client("examples", "List built-in or saved example prompts")
             .arg(text("language", "Language code, or instrumental"))
             .arg(text("style", "Match part of a style or family"))
@@ -292,6 +402,99 @@ pub fn parser() -> Command {
 mod tests {
     use super::parser;
     use clap::{ColorChoice, error::ErrorKind};
+
+    #[test]
+    fn model_selection_respects_saved_choices_and_rejects_mixed_families() {
+        let saved = serde_json::json!({"model":"ace-step-1.5","step_lm":"0.6B","step_dit":"turbo"});
+        let select = |args: &[&str]| {
+            let matches = parser().try_get_matches_from(args).unwrap();
+            super::model_selection(matches.subcommand().unwrap().1, &saved)
+        };
+        let step = select(&["acemusic", "serve"]).unwrap().step.unwrap();
+        assert_eq!((step.lm, step.dits()), ("0.6B", vec!["turbo"]));
+        assert!(
+            !select(&["acemusic", "serve", "--model", "flash"])
+                .unwrap()
+                .any()
+        );
+        assert!(
+            select(&["acemusic", "serve", "--model", "yue2"])
+                .unwrap()
+                .yue2
+        );
+        for cmd in ["download", "setup", "serve"] {
+            for args in [
+                ["--model", "flash", "--step-dit", "sft"],
+                ["--model", "flash", "--step-vae", "scragvae"],
+                ["--model", "yue2", "--step-lm", "4B"],
+                ["--model", "ace-step-1.5", "--precision", "bf16"],
+            ] {
+                let mut command = vec!["acemusic", cmd];
+                command.extend(args);
+                assert!(select(&command).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn every_precision_flag_offers_exactly_the_known_precisions() {
+        let known: Vec<&str> = acemusic::plan::Precision::ALL
+            .iter()
+            .map(|precision| precision.name())
+            .collect();
+        for path in [
+            &["serve"][..],
+            &["service", "start"],
+            &["setup"],
+            &["download"],
+        ] {
+            let mut command = parser();
+            for name in path {
+                command = command.find_subcommand(name).expect("subcommand").clone();
+            }
+            let argument = command
+                .get_arguments()
+                .find(|argument| argument.get_id() == "precision")
+                .expect("--precision");
+            let offered: Vec<String> = argument
+                .get_possible_values()
+                .iter()
+                .map(|value| value.get_name().to_owned())
+                .collect();
+            assert_eq!(offered, known, "{path:?}");
+            // The parser itself refuses anything else, and names what it takes.
+            let mut arguments = vec!["acemusic"];
+            arguments.extend(path.iter().copied());
+            arguments.extend(["--precision", "fp16"]);
+            let error = parser()
+                .color(ColorChoice::Never)
+                .try_get_matches_from(arguments)
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidValue, "{path:?}");
+            assert!(
+                error.to_string().contains("bf16, int8, int4, fp8, mxfp8"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn profile_save_takes_a_file_and_refuses_list() {
+        let matches = parser()
+            .try_get_matches_from([
+                "acemusic", "profile", "--show", "latest", "--save", "r.json",
+            ])
+            .unwrap();
+        let (_, profile) = matches.subcommand().unwrap();
+        assert_eq!(
+            profile.get_one::<String>("save").map(String::as_str),
+            Some("r.json")
+        );
+        let refused = parser()
+            .try_get_matches_from(["acemusic", "profile", "--list", "--save", "r.json"])
+            .unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::ArgumentConflict);
+    }
 
     #[test]
     fn documented_help_matches_parser_without_running_the_cli() {

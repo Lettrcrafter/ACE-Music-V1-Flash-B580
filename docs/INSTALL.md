@@ -39,7 +39,7 @@ irm https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/latest/download/ins
 
 Then `acemusic run "Warm jazz piano" -o piano.flac`. The scripts are [install.sh](../src/tools/install.sh) and [install.ps1](../src/tools/install.ps1); they check the download against its published checksum and leave PATH and shell startup files alone.
 
-The desktop client lives in `src/desktop/` and reuses the current web page. The CLI and desktop share one Rust service and one uv-managed Python environment. See [desktop and environment setup](desktop.md) for native installation, first launch, supported platforms and developer builds.
+The desktop client lives in `src/desktop/` and reuses the current web page. The CLI and desktop share one Rust service and the same set of uv-managed Python environments. See [desktop and environment setup](desktop.md) for native installation, first launch, supported platforms and developer builds.
 
 The following steps are for developers working from source.
 
@@ -139,7 +139,61 @@ See the [command reference](../skills/acemusic/references/cli.md) and the [servi
 
 ## Models
 
+Apple silicon uses the same MLX environment for Flash, both ACE-Step versions and YuE2. Install the `mlx` extra from source. The model-specific Torch extras below apply to PyTorch installations. The original model files work directly. Switching backends needs no converted weights. SheetSage2 stays separate.
+
+On MLX, ACE-Step 1.5 automatically uses 8-bit LM projections for the 0.6B LM or Macs with at least 24 GiB of memory. Below 24 GiB, ACE-Step 1.5 runs in stages. The staged 4B LM and YuE2 use 8 bits with at least 16 GiB, otherwise 4 bits. These thresholds are estimates. Override with `--bits 4`, `--bits 8` or `--bits 16`. This is an in-memory choice. It leaves the audio models and files unchanged. ACE-Step 1.0 has no music LM. Use `--backend pytorch` for the Torch path. On Linux with NVIDIA, ACE-Step 1.5 can automatically use an installed vLLM profile with at least 24 GiB of available GPU memory and no explicit device or staging override. Otherwise it uses Transformers. C++ and GGUF remain Flash-specific.
+
 All backends read one models directory: the saved setting, otherwise `models/` in a source checkout or `~/.local/share/acemusic/models/` in a package installation. `--models` overrides it. You can also set it from the page, under the directory settings.
+
+Flash defaults to 16 midpoint steps. For cover transcription, add SheetSage2 and MERT in Setup or run the following commands.
+
+```sh
+acemusic download --sheetsage2
+acemusic setup --sheetsage2
+```
+
+YuE2 renders the full song before playback. Choose melody and chords, melody only or direct generation without ABC. Include tempo, key and meter in the description.
+
+```sh
+acemusic setup --model yue2
+acemusic service start --model yue2
+```
+
+The [YuE2 weights](https://github.com/multimodal-art-projection/YuE/blob/main/MODEL_LICENSE) use CC BY-NC 4.0 with additional permissions for individual creators.
+For PyTorch from source, add `--extra yue2` to your usual sync command. Keep a device-specific PyTorch
+build if you installed one manually and add tiktoken if missing. SheetSage2 uses its own Python 3.11 environment.
+
+Leave target length blank or enter `-1` for automatic length on the optional models. YuE2 stops on its end token, up to 360 seconds. ACE-Step 1.5 plans a duration with its LM before generating five codes per second. ACE-Step 1.0 draws a duration between 30 and 240 seconds using the song seed. Set a maximum to limit any of these, or enter a positive whole number of seconds for a fixed length.
+
+**ACE-Step 1.5 (optional)**
+
+Select ACE-Step 1.5 in desktop Setup, on its own or alongside Flash. The default 4B LM, XL SFT DiT, shared text encoder and official VAE need 18.58 GiB.
+
+Choose [ScragVAE](https://huggingface.co/scragnog/Ace-Step-1.5-ScragVAE) in Setup or pass `--step-vae scragvae` to both setup and service start to use the community decoder. Switch back in Settings or use `--step-vae official`. Each decoder has its own folder. Installing both keeps your selection.
+
+Setup downloads the selected files from Hugging Face and, on PyTorch, prepares an isolated environment for all 1.5 recipes. Managed environments reuse the uv cache. Explicit developer interpreters are checked and left unchanged. For PyTorch from source use the `step15` extra. To preview an installation or run the model from the command line, use
+
+```sh
+acemusic download --model ace-step-1.5 --dry-run --json
+acemusic setup --model ace-step-1.5
+acemusic service start --model ace-step-1.5
+```
+
+Choose `--step-lm 0.6B` for the smaller LM. Repeat `--step-dit` with `turbo`, `sft`, `xl-turbo` or `xl-sft` to install more weights. Serve one DiT at a time. Turbo uses 8 steps with no guidance. SFT uses 50 steps with guidance 7. The LM runs without CFG. Choose a duration from 10 to 600 seconds in whole seconds, or leave it blank for the LM to choose. Use Flash for ABC output and retakes.
+
+To make a cover, drag a library song into **Reference song** or use `acemusic run "jazz" --cover song.wav`. ACE-Step 1.5 encodes the recording into 5 Hz music codes and skips the LM. It needs no transcription. Flash and YuE2 follow the song's ABC score. If none is available, install SheetSage2 in Setup to transcribe it. ACE-Step 1.0 does not support covers.
+
+On ACE-Step 1.5, enable streaming in the composer to listen before the song finishes. The CLI streams by default. Use `--whole-song` for a single render. Short songs may fit in one window. With `--staged`, 1.5 finishes generating codes before loading the DiT.
+
+**ACE-Step 1.0 (optional)**
+
+Choose ACE-Step 1.0 in Setup or reopen Setup from Settings. This downloads 7.71 GiB and, on PyTorch, prepares a separate environment. PyTorch source installs use `--extra step15 --extra step10`. The text encoder and DiT generate whole songs of 10–240 seconds. This model has no music LM. Lyrics use simplified normalization with Mandarin pinyin.
+
+```sh
+acemusic download --model ace-step-1.0 --dry-run --json
+acemusic setup --model ace-step-1.0
+acemusic service start --model ace-step-1.0
+```
 
 To choose a model set and LM precision explicitly, start the service before running a song:
 
@@ -154,7 +208,11 @@ MLX and PyTorch/vLLM also accept individual `--target`, `--drafter`, `--dit` and
 | `lm/` | the language model, its tokenizer and the loop weights |
 | `drafter/` | the DSpark draft model that speeds the language model up |
 | `dit/` | the DiT and its text tokenizer |
-| `decoder/` | the audio decoder |
+| `decoder/` | the Flash audio decoder |
+| `step10/` | ACE-Step 1.0 UMT5, DiT, MusicDCAE, vocoder |
+| `step15/` | ACE-Step 1.5 LM, DiT, Qwen3-Embedding, VAE |
+| `yue2/` and `yue2/vae/` | the YuE2 models, tokenizer and verified inference code |
+| `sheetsage2/` | optional transcription models and environment |
 | `gguf/` | the converted files for the C++ backend |
 
 On Apple silicon, MLX uses the full `drafter/`. On NVIDIA, the default vLLM configuration generates songs with the language model alone. To enable optional drafting, run `acemusic setup --with-drafter`. Setup prepares the music vocabulary locally from the full drafter and enables it for the matching language model at the next automatic service start. The reviewed release supplies the BF16 drafter in `drafter/` for these target precisions.

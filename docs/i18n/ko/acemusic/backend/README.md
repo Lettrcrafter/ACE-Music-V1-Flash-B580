@@ -14,6 +14,10 @@
 
 <a id="check-the-pytorch-audio-models-independently"></a>
 
+Apple Silicon에서는 Flash, ACE-Step 1.0, 1.5, YuE2가 MLX 환경을 공유합니다. 소스 설치에는 `--extra mlx`를 사용하세요. 아래 모델별 Torch 의존성은 PyTorch용입니다. 원본 가중치를 변환하거나 다시 받을 필요가 없습니다. SheetSage2는 독립 환경에서 실행됩니다.
+
+MLX 자동 설정에서 ACE-Step 1.5의 0.6B LM은 8비트로 실행됩니다. 메모리가 24 GiB 미만이면 1.5는 단계별로 실행됩니다. 4B LM과 YuE2는 16 GiB 이상에서 8비트, 그 미만에서는 4비트를 사용합니다. 메모리 기준은 추정치입니다. 시작할 때 `--bits 4`, `--bits 8`, `--bits 16`으로 지정할 수 있습니다. 오디오 모델과 파일은 변경되지 않습니다. ACE-Step 1.0에는 음악 LM이 없습니다. `--backend pytorch`로 PyTorch를 지정할 수 있습니다. Linux NVIDIA 환경에서 가용 VRAM이 24 GiB 이상이고 기기나 단계별 로딩을 지정하지 않으면 1.5는 설치된 vLLM 환경을 자동 선택할 수 있습니다. 다른 PyTorch 환경에서는 Transformers가 기본입니다. C++와 GGUF는 Flash에서만 사용합니다.
+
 ## PyTorch 오디오 모델 개별 검증
 
 상주 워커는 `pytorch/dit.py`와 `pytorch/audio_decoder.py`를 로드합니다. DiT는 릴리스 가중치 디렉터리와 기본 플로우 샘플러를 사용합니다. 디코더는 128채널 float32 잠재 표현을 받아 48 kHz 스테레오를 반환합니다. 각 명령은 선택한 오디오 모델만 로드합니다. 로컬 MPS 재실행에는 PyTorch 2.15.0과 Transformers 5.12.1을 사용했습니다.

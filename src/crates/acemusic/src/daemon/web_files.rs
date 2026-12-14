@@ -1,7 +1,7 @@
 //! The web page's files, compiled into the program, and a version that changes when any of them does.
 
 /// Every file `static_file` serves.
-const STATIC_PATHS: [&str; 16] = [
+const STATIC_PATHS: [&str; 22] = [
     "/",
     "/app.js",
     "/stage-timeline.js",
@@ -15,8 +15,14 @@ const STATIC_PATHS: [&str; 16] = [
     "/worklet.js",
     "/style.css",
     "/examples.json",
+    "/step-examples.json",
+    "/step-examples.LICENSE",
+    "/wsb.json",
     "/prompts.js",
     "/abcjs.js",
+    "/model-picker.css",
+    "/ace-step.png",
+    "/yue-mark.svg",
     "/logo.jpg",
 ];
 
@@ -95,6 +101,18 @@ pub(super) fn static_file(path: &str) -> Option<(&'static str, &'static [u8])> {
             "application/json; charset=utf-8",
             include_bytes!("../../../../../acemusic/data/examples.json"),
         ),
+        "/step-examples.json" => (
+            "application/json; charset=utf-8",
+            include_bytes!("../../../../web/step-examples.json"),
+        ),
+        "/step-examples.LICENSE" => (
+            "text/plain; charset=utf-8",
+            include_bytes!("../../../../web/step-examples.LICENSE"),
+        ),
+        "/wsb.json" => (
+            "application/json; charset=utf-8",
+            include_bytes!(concat!(env!("OUT_DIR"), "/wsb.json")),
+        ),
         "/prompts.js" => (
             "text/javascript; charset=utf-8",
             include_bytes!("../../../../web/prompts.js"),
@@ -102,6 +120,18 @@ pub(super) fn static_file(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/abcjs.js" => (
             "text/javascript; charset=utf-8",
             include_bytes!("../../../../web/vendor/abcjs-basic-min.js"),
+        ),
+        "/model-picker.css" => (
+            "text/css; charset=utf-8",
+            include_bytes!("../../../../desktop/launcher/model-picker.css"),
+        ),
+        "/ace-step.png" => (
+            "image/png",
+            include_bytes!("../../../../desktop/launcher/ace-step.png"),
+        ),
+        "/yue-mark.svg" => (
+            "image/svg+xml",
+            include_bytes!("../../../../desktop/launcher/yue-mark.svg"),
         ),
         "/logo.jpg" => ("image/jpeg", include_bytes!("../../../../web/logo.jpg")),
         _ => return None,

@@ -15,6 +15,7 @@
 **ACE Music v1 Flash**는 로컬 추론에 특화해 학습한 ACE Music v1 버전입니다. ACE Music v1은 [AA](https://artificialanalysis.ai/music/leaderboard/vocals)에서 1위를 기록하고 있습니다. Flash는 빠른 추론 속도와 함께, [WSB](https://huggingface.co/datasets/m-a-p/WildSongBench)와 [ASB](docs/RESULTS.md#ace-song-bench-asb)에서 비교한 가중치 공개 모델 중 곡 품질과 프롬프트 일치도 모두 최고 점수를 기록했습니다. [Qwen3.5 2B](https://huggingface.co/Qwen/Qwen3.5-2B-Base)를 [**루프형 트랜스포머**](https://arxiv.org/abs/2610.23036)로 바꾼 구조를 기반으로 하며, 개인 컴퓨터에서 곡 전체를 재생 속도보다 빠르게 스트리밍 생성합니다. 오픈 소스이며 무료로 사용할 수 있고, 로컬 실행을 우선합니다. 설치 없이 사용하려면 [acemusic.ai](https://acemusic.ai/acemusic-v1-flash/)에서 온라인으로 체험할 수 있습니다.
 
 <p align="center">
+  <a href="#models"><b>모델</b></a> ·
   <a href="#install"><b>설치</b></a> ·
   <a href="#evaluation"><b>평가</b></a> ·
   <a href="#architecture"><b>아키텍처</b></a> ·
@@ -27,8 +28,23 @@
 </p>
 
 <p align="center">
-  <img src="../../images/app-page.gif" alt="로컬에서 실행 중인 acemusic 페이지: 왼쪽은 작곡 패널, 가운데는 곡 라이브러리, 오른쪽은 현재 곡이며, 하단 플레이어에서 곡이 재생되고 있습니다" width="100%">
+  <img src="../../images/app-page.gif" alt="작곡 화면에서 모델을 전환하고 설정에서 ACE-Step 1.5를 구성한 뒤 라이브러리에서 곡의 출처를 확인하는 모습입니다." width="100%">
 </p>
+
+<a id="models"></a>
+
+### 생성 모델 선택
+
+| 모델 | 추천 용도 |
+| --- | --- |
+| **Flash** | 기본 모델입니다. 다양한 장르와 세밀한 지시, 실험적인 사운드에 잘 맞으며 생성 중에 들을 수 있습니다. |
+| **YuE2** | 중국어 팝에 추천합니다. 멜로디와 코드, 멜로디만, ABC 악보 없이 생성 중에서 선택할 수 있습니다. |
+| **ACE-Step 1.5** | 커버와 편곡에 적합합니다. 기본값은 4B 언어 모델과 XL SFT이며 단계 수가 적은 Turbo도 선택할 수 있습니다. |
+| **ACE-Step 1.0** | 음악 언어 모델 없이 태그와 가사로 바로 생성합니다. |
+
+처음 설치할 때 여러 모델을 선택할 수 있습니다. 설정에서 모델이나 SheetSage2를 추가할 수 있습니다. 작곡 옆의 모델 이름을 누르고 다른 모델을 선택해 서비스를 재시작해도 설명, 가사, 시드는 유지됩니다. 명령줄에서 지정한 모델은 화면에서 바꿀 수 없습니다.
+
+### Flash의 주요 기능
 
 - 🎤 **프롬프트 하나로 곡 전체를 만듭니다.** 설명과 선택 사항인 가사를 바탕으로, 30개 언어의 보컬 곡이나 연주곡을 최대 10분 길이의 48 kHz 스테레오로 생성합니다.
 - ⚡ **만들어지는 동안 바로 들을 수 있습니다.** RTX 5090에서는 4.4초, M5 Max에서는 10.7초 후 첫 오디오가 나오며, 3분 40초 길이의 곡은 55초 만에 완성됩니다.
@@ -68,6 +84,8 @@ acemusic run "your description of the song" --lyrics-file lyrics.txt -o song.fla
 처음 실행하면 백그라운드 서비스가 시작됩니다. http://127.0.0.1:23765 에 접속하면 웹 페이지가 열립니다. 이 페이지에서는 생성되는 곡을 바로 재생하고, 악보를 확인하며, 모든 버전을 보관할 수 있습니다.
 
 📖 **[설치 가이드](docs/INSTALL.md)**: 기기별 요구 사항(디스크 공간 약 13 GB, GPU 메모리 최소 8 GB), 모든 백엔드와 정밀도 옵션, 소스에서 설치하는 방법을 안내합니다.
+
+Apple Silicon에서는 모든 모델의 원본 가중치를 MLX로 직접 읽습니다. 스트리밍과 기기별 설정, CLI 사용법은 [모델 설치 안내](docs/INSTALL.md#모델)를 참고하세요.
 
 <a id="evaluation"></a>
 
@@ -165,7 +183,7 @@ Claude Code에서는 `/plugin marketplace add ACE-Music/ACE-Music-V1-Flash`를 �
 | [명령줄](docs/CLI.md)과 [명령 참조](skills/acemusic/references/cli.md) | 작업별 전체 명령과 모든 옵션 |
 | [앱 가이드](docs/APP.md)와 [데스크톱 클라이언트](docs/desktop.md) | 웹 페이지와 데스크톱 앱: 곡 생성, 편집, 커버 만들기, 라이브러리, 설정 |
 | [HTTP API](docs/API.md) | 서비스가 받는 모든 요청과 예시 |
-| [커버](docs/COVER.md) | 채보한 악보를 바탕으로 곡의 커버를 만드는 방법 |
+| [커버](docs/COVER.md) | 원곡 오디오 또는 ABC 악보를 사용한 커버 |
 | [프롬프트 작성법(영어)](../../PROMPTING.md) | 설명과 가사를 쓰는 방법, 그리고 텍스트보다 우선하는 설정 |
 | [작동 방식](docs/HOW_IT_WORKS.md) | 세 모델, 루프형 트랜스포머, 스트리밍 |
 | [결과](docs/RESULTS.md)와 [결과 재현](docs/REPRODUCE.md) | 모든 품질·속도 표, YuE2 논문의 행, 프롬프트, 시드, 평가 도구 |
@@ -196,3 +214,13 @@ Claude Code에서는 `/plugin marketplace add ACE-Music/ACE-Music-V1-Flash`를 �
 ```
 
 Flash는 루프형 트랜스포머, Qwen3.5, DSpark, YuE2, εar-VAE2, SheetSage2, ACE-Step 1.5 등을 기반으로 합니다. [감사의 글과 서드파티 코드](docs/ACKNOWLEDGEMENTS.md)를 참고하세요.
+
+## 스타 수 추이
+
+<a href="https://www.star-history.com/?repos=ace-music%2Face-music-v1-flash&type=date&legend=top-left">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=ace-music/ace-music-v1-flash&type=date&theme=dark&legend=top-left" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=ace-music/ace-music-v1-flash&type=date&legend=top-left" />
+   <img alt="스타 수 추이" src="https://api.star-history.com/chart?repos=ace-music/ace-music-v1-flash&type=date&legend=top-left" />
+ </picture>
+</a>

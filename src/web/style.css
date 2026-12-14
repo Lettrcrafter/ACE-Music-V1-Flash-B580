@@ -146,17 +146,39 @@ summary::-webkit-details-marker { display:none }
 /* Panels */
 .shell { display:grid; grid-template-columns:minmax(340px,1.25fr) minmax(300px,1.1fr) minmax(320px,.95fr); gap:12px; padding:10px 12px; min-height:0 }
 .shell > section { min-width:0; min-height:0; overflow:auto; padding:24px; background:var(--surface); border-radius:var(--r-panel); scrollbar-width:thin; scrollbar-color:var(--line) transparent }
-.history { display:grid; grid-template-rows:auto auto minmax(0,1fr) auto; gap:14px }
-.history .section-head { margin-bottom:0 }
+.history { display:grid; grid-template-columns:minmax(0,1fr); grid-template-rows:auto auto minmax(0,1fr) auto; gap:14px }
+.history .section-head { margin-bottom:0; flex-wrap:wrap; row-gap:6px }
 /* The song alone, across the window. */
 .song-full .shell { grid-template-columns:minmax(0,1fr) }
 .song-full .compose,.song-full .history { display:none }
 .song-full .stage > * { width:100%; max-width:980px; margin-left:auto; margin-right:auto }
 
 /* Create */
+.compose-heading { display:flex; flex-wrap:wrap; align-items:center; gap:6px 12px; min-width:0; margin-inline-end:auto }
+.compose-heading h1 { margin:0 }
+#generation-model { display:inline-flex; align-items:center; gap:9px; padding:0 12px; min-height:28px; height:auto;
+  font-size:12.5px; font-weight:600; color:#ddd; white-space:normal; text-align:left }
+#generation-model::after { content:""; width:5px; height:5px; flex:none; border:solid var(--dim);
+  border-width:0 1.5px 1.5px 0; transform:translateY(-1px) rotate(45deg) }
+#generation-model[aria-expanded=true]::after { transform:translateY(1px) rotate(225deg) }
+#model-switcher { margin:-6px 0 18px }
+#installed-models { display:grid; gap:4px; max-height:224px; overflow:auto; border-radius:14px }
+#installed-models button { display:flex; align-items:center; gap:10px; padding:7px 12px 7px 8px;
+  height:auto; border-radius:12px; text-align:left; white-space:normal }
+#installed-models button:focus-visible { outline-offset:-2px }
+#installed-models button[aria-current=true] { background:#1b2343; color:white; opacity:1 }
+#installed-models button[aria-current=true]::after { content:"✓"; margin-left:auto; color:#9db3ff }
+#installed-models img { width:28px; height:28px; object-fit:contain; border-radius:7px; background:black }
+#installed-models .legacy-mark { filter:invert(1) }
+#installed-models .yue-mark { background:#fff0e1; padding:3px }
+#switch-notice:not(:empty),#switch-status:not(:empty) { margin-top:8px }
+#model-details { margin:0 0 10px; color:var(--dim); font-size:13px; overflow-wrap:anywhere }
 form { display:grid; gap:18px }
 .fields { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px }
 .switches { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:10px 14px }
+#yue2-plan { min-width:0; border:0; margin:0 }
+#yue2-plan span { min-height:28px; height:auto; text-align:center; line-height:1.15 }
+#yue2-plan label:has(input:disabled) { cursor:not-allowed; opacity:.5 }
 /* One segmented control for every either-or choice: output mode, score view, list or covers. */
 .segment,.tabs { display:flex; gap:2px; width:max-content; max-width:100%; background:#000; border-radius:999px; padding:3px }
 .segment label { display:block; position:relative; cursor:pointer; color:var(--dim); font-size:13px }
@@ -180,6 +202,21 @@ form { display:grid; gap:18px }
 .switch input:disabled { cursor:default }
 /* The action row: one height, one quiet fill; Generate is the only filled colour and the only word. */
 .actions > * { height:44px }
+#generation-progress {
+  grid-column:1/-1; display:flex; gap:10px; align-items:center; height:auto;
+  font-size:12px; font-variant-numeric:tabular-nums; color:var(--dim);
+}
+#progress-label { color:var(--text); overflow:hidden; white-space:nowrap; text-overflow:ellipsis }
+#progress-count { white-space:nowrap }
+#progress-percent { color:var(--text); min-width:4ch; text-align:right }
+#progress-bar {
+  flex:1; min-width:44px; height:4px; border:0; border-radius:4px; overflow:hidden;
+  appearance:none; background:var(--line); accent-color:var(--signal);
+}
+#progress-bar::-webkit-progress-bar { background:var(--line) }
+#progress-bar::-webkit-progress-value { background:var(--signal); border-radius:4px }
+#progress-bar::-moz-progress-bar { background:var(--signal); border-radius:4px }
+#progress-bar:indeterminate { appearance:auto }
 .actions .primary { padding:0 20px; font-size:15px; font-weight:600; letter-spacing:.01em }
 .actions .icon { width:44px; padding:0; display:grid; place-items:center; color:var(--text) }
 .actions .icon svg { width:15px; height:15px; fill:currentColor }
@@ -280,7 +317,9 @@ form { display:grid; gap:18px }
 .song-head .cover-button { grid-row:1/3 }
 .song-head .song-name { display:contents }
 .song-head #song-title { grid-column:2; align-self:end }
-.song-head #seed { grid-column:2; align-self:start; padding-left:0 }
+.song-byline { grid-column:2; align-self:start; display:flex; align-items:center; flex-wrap:wrap; gap:4px 12px; font-size:13px }
+#song-source { min-width:0; display:flex }
+#seed:empty { display:none }
 .song-head .song-actions { grid-column:1/-1; margin-top:12px }
 .song-head #change-cover { margin-left:auto }
 /* The song's rating shows only once given, as a quiet mark; rating itself is done in the
@@ -344,7 +383,16 @@ button svg { pointer-events:none }
 .cover { width:56px; height:56px; border-radius:var(--r-field); object-fit:cover; background:#000 }
 .song-title { font-weight:650; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
 .song-caption { color:var(--dim); font-size:12.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
-.song-facts { color:var(--dim); font-size:12px; font-variant-numeric:tabular-nums; white-space:pre }
+.song-facts { display:flex; align-items:center; flex-wrap:wrap; gap:2px 10px; color:var(--dim); font-size:12px; font-variant-numeric:tabular-nums }
+.song-source { display:inline-flex; align-items:center; gap:5px; color:#bdbdbd; font-weight:500; overflow-wrap:anywhere }
+.song-source::before { content:""; flex:none; width:1.25em; height:1.25em; border-radius:4px; background:center / cover no-repeat }
+.song-source[data-model=flash]::before { background-image:url(/logo.jpg) }
+.song-source[data-model=yue2]::before { background:#fff0e1 url(/yue-mark.svg) center / 82% no-repeat }
+.song-source[data-model^="ace-step-"]::before { background-image:url(/ace-step.png) }
+.song-source[data-model="ace-step-1.0"]::before { filter:invert(1) }
+.song-source[data-model=upload]::before {
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23bdbdbd' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M8 10V2m-3.5 3.5L8 2l3.5 3.5M2 10v3a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1v-3'/%3E%3C/svg%3E");
+}
 .song-rate { display:flex; gap:2px; padding-right:8px }
 .song-rate .rate { width:30px; height:30px; background:transparent }
 .song-rate .rate:not(:disabled):hover { background:var(--hover) }
@@ -362,8 +410,8 @@ button svg { pointer-events:none }
 .history-actions button { height:auto; min-height:var(--h-tool); padding:7px 14px; white-space:normal; text-align:start }
 
 /* Player bar: the song on the left, transport over the waveform in the middle, actions on the right */
-.playbar { position:relative; overflow:hidden; --pulse:0; --glow:255 255 255;
-  display:grid; grid-template-columns:minmax(0,1fr) minmax(0,880px) minmax(0,1fr); align-items:center; gap:28px; padding:14px 28px 16px }
+.playbar { position:relative; --pulse:0; --glow:255 255 255;
+  display:grid; grid-template-columns:minmax(224px,1fr) minmax(0,880px) minmax(224px,1fr); align-items:center; gap:28px; padding:14px 28px 16px }
 /* A soft light behind the transport that swells with the bass of what is playing. */
 .playbar::before { content:""; position:absolute; left:50%; top:50%; width:min(1100px,62%); height:70%; transform:translate(-50%,-50%) scaleX(calc(.9 + .15 * var(--pulse)));
   background:radial-gradient(closest-side,rgb(var(--glow) / calc(.04 + .24 * var(--pulse))),transparent); pointer-events:none }
@@ -393,6 +441,20 @@ button svg { pointer-events:none }
 .bar-tools .rate { width:32px; height:32px; background:transparent; color:var(--text) }
 .bar-tools .rate:not(:disabled):hover { background:var(--raised) }
 .bar-tools .rate[aria-pressed=true] { background:var(--text); color:#000 }
+#volume-control { position:relative; display:flex }
+#volume-button[aria-expanded=true] { background:var(--raised) }
+#volume-button:not([data-level=off]) .sound-off,
+#volume-button[data-level=off] .sound-low,
+#volume-button:not([data-level=high]) .sound-high { display:none }
+#volume-panel {
+  position:absolute; z-index:7; bottom:calc(100% + 10px); inset-inline-start:-9px;
+  display:flex; align-items:center; gap:10px; padding:8px 14px 8px 8px;
+  border:1px solid var(--line); border-radius:999px; background:var(--raised);
+  box-shadow:0 6px 24px rgb(0 0 0 / .45);
+}
+#volume-mute:not([aria-pressed=true]):hover { background:var(--hover) }
+#volume { width:118px; height:28px; margin:0; cursor:pointer; accent-color:var(--text) }
+#volume-value { min-width:40px; font-size:12px; color:var(--text); text-align:end }
 
 /* Very wide screens: the three panels stop growing and sit in the middle. */
 @media (min-width:2200px) {
@@ -407,7 +469,7 @@ button svg { pointer-events:none }
   .stage { order:2 }
   .history { order:3; grid-column:1/-1 }
   #history-list { max-height:none; overflow:visible }
-  .actions { position:static; margin:0; padding:0 }
+  .actions { position:static; margin:0; padding:0; scroll-margin-bottom:120px }
   .playbar { position:sticky; bottom:0; z-index:4; background:var(--base); grid-template-columns:minmax(0,1fr) minmax(0,1.7fr) auto; gap:18px; padding:12px 18px 14px }
   .song-full .history { display:none }
 }
@@ -420,11 +482,13 @@ button svg { pointer-events:none }
   .history { grid-column:auto }
   .fields { grid-template-columns:repeat(2,minmax(0,1fr)) }
   /* Two rows: the song and the transport, then the progress across. */
-  .playbar { grid-template-columns:minmax(0,1fr) auto; gap:8px 12px; padding:10px 14px 12px }
+  .playbar { grid-template-columns:minmax(0,1fr) auto auto; gap:8px 12px; padding:10px 14px 12px }
   .bar-centre { display:contents }
   .bar-buttons { gap:8px }
   .bar-progress { grid-column:1/-1 }
-  .bar-tools { display:none }
+  .bar-tools { grid-row:1; grid-column:3 }
+  .bar-tools > .rate { display:none }
+  #volume-panel { inset-inline-start:auto; inset-inline-end:0 }
   #bar-cover { width:46px; height:46px; border-radius:10px }
   .track { height:24px }
   #seek::-webkit-slider-thumb { height:24px }
@@ -434,11 +498,26 @@ button svg { pointer-events:none }
 }
 @media (max-width:430px) {
   .shell > section { padding:18px 14px }
-  /* One row still fits: the icon buttons are narrow. */
-  .actions { grid-template-columns:minmax(0,1fr) auto auto auto }
+  .history .section-head { display:grid; grid-template-columns:minmax(0,1fr) auto auto }
+  .history .section-head select { grid-column:1/3; width:100%; max-width:none }
+  #upload-song { grid-column:2/4 }
+  .library-filters .view-mode { flex-basis:100% }
+  .view-mode button { flex:1; justify-content:center }
+  .actions { gap:6px }
+  .actions .primary { padding:0 6px; font-size:14px }
+  .actions .icon { width:38px }
+  .count .step { width:26px }
+  #generation-progress { gap:6px }
   .segment span { padding:6px 10px }
   .song-rate { display:none }
   .bar-buttons #previous { display:none }
+}
+@media (max-width:370px) {
+  /* Keep the entire model name together below the title and its tools. */
+  .compose .section-head { flex-wrap:wrap; row-gap:6px }
+  .compose-heading { display:contents }
+  .compose-heading h1 { margin-inline-end:auto }
+  #generation-model { order:1 }
 }
 @media (prefers-reduced-motion:reduce) { * { animation:none !important; transition:none !important } }
 
@@ -475,15 +554,35 @@ body.score-expanded { overflow:hidden }
 #launch-manual .launch-number { margin-left:26px }
 #launch-manual .launch-number input { width:8em }
 #launch-manual .launch-number input:disabled { opacity:.5 }
+#launch-vllm { display:grid; gap:8px }
+#launch-vllm .hint,#launch-restart { margin:0 }
+/* Runtime and hardware: what this launch found, applied and loaded. Read-only, folded. */
+#runtime-settings,#runtime-panel,#runtime-panel > summary { min-width:0 }
+#runtime-panel > summary { font-size:15px }
+#runtime-panel > summary > span:first-of-type { flex:none }
+.runtime-summary { margin-inline-start:auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--dim); font-size:12.5px; font-weight:400; font-variant-numeric:tabular-nums }
+#runtime-panel[open] .runtime-summary { visibility:hidden }
+.runtime-facts { display:grid; gap:8px; margin:0; font-size:13px }
+.runtime-facts div { display:grid; grid-template-columns:minmax(7em,34%) minmax(0,1fr); gap:14px }
+.runtime-facts dt { color:var(--dim) }
+.runtime-facts dd { margin:0; overflow-wrap:anywhere; font-variant-numeric:tabular-nums }
+.runtime-facts dd[data-state=failed] { color:var(--alarm) }
+.runtime-notes { margin:12px 0 0; padding-inline-start:18px; color:var(--dim); font-size:12.5px; overflow-wrap:anywhere }
+.runtime-notes:empty { display:none }
+.runtime-warning { color:var(--flash); overflow-wrap:anywhere }
+.runtime-tools { display:flex; align-items:center; gap:12px; margin-top:12px }
+.runtime-tools .hint { flex:1; min-width:0; margin:0 }
+.runtime-tools button { height:28px; margin-inline-start:auto }
+@media (max-width:430px) { .runtime-facts div { grid-template-columns:minmax(0,1fr); gap:2px } }
 #service-log { margin:0; overflow-wrap:anywhere; user-select:text }
 #directories input { width:100%; font-size:12.5px }
 #service-settings button { justify-self:start; height:34px; padding:0 14px; border:1px solid var(--line); border-radius:var(--r-field); background:transparent }
 #service-settings button:not(:disabled):hover { background:var(--hover) }
-#stopped-dialog,#delete-song-dialog { max-width:28rem; padding:24px; border:1px solid var(--line); border-radius:var(--r-panel); background:var(--surface); color:var(--text) }
-#stopped-dialog h2,#delete-song-dialog h2 { margin:0 0 8px; font-size:18px }
-#delete-song-dialog { width:min(28rem,92vw); overflow-wrap:anywhere }
-#delete-song-dialog::backdrop { background:rgb(0 0 0 / .72) }
-#delete-song-dialog > div { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:10px; margin-top:22px }
+#stopped-dialog,#delete-song-dialog,#switch-dialog { max-width:28rem; padding:24px; border:1px solid var(--line); border-radius:var(--r-panel); background:var(--surface); color:var(--text) }
+#stopped-dialog h2,#delete-song-dialog h2,#switch-dialog h2 { margin:0 0 8px; font-size:18px }
+#delete-song-dialog,#switch-dialog { width:min(28rem,92vw); overflow-wrap:anywhere }
+#delete-song-dialog::backdrop,#switch-dialog::backdrop { background:rgb(0 0 0 / .72) }
+#delete-song-dialog > div,#switch-dialog > div { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:10px; margin-top:22px }
 #delete-song-confirm { background:var(--alarm); color:var(--base); font-weight:600 }
 #delete-song-confirm:hover { filter:brightness(1.12) }
 #stopped-dialog p { margin:0; color:var(--dim) }
@@ -522,6 +621,9 @@ body.score-expanded { overflow:hidden }
 .cover-card p { color:var(--dim); font-size:13px; line-height:1.55 }
 .cover-card a { color:var(--text) }
 .cover-card .close { position:absolute; top:16px; right:14px }
+.cover-card summary { cursor:pointer; font-size:13px }
+.cover-card details[open] summary { margin-bottom:12px }
+.cover-card code { user-select:all; overflow-wrap:anywhere; font-size:13px }
 .steps { margin:0; padding-left:20px; display:grid; gap:12px; font-size:13px; color:var(--text); min-width:0 }
 .steps li { min-width:0; overflow-wrap:anywhere }
 .steps li::marker { color:var(--dim) }
@@ -544,14 +646,15 @@ body.score-expanded { overflow:hidden }
 .glyph.done .i-done { display:inline }
 
 /* Prompt library: a sheet over the page; filters on one line, prompts as cards. */
-#prompt-library { width:min(780px,calc(100vw - 32px)); height:min(820px,calc(100dvh - 48px)); padding:0; border:0; border-radius:var(--r-panel);
+#prompt-library { width:min(960px,calc(100vw - 32px)); height:min(820px,calc(100dvh - 48px)); padding:0; border:0; border-radius:var(--r-panel);
   background:var(--surface); color:var(--text); overflow:hidden }
 #prompt-library[open] { display:grid; grid-template-rows:auto auto minmax(0,1fr) }
 #prompt-library::backdrop { background:rgba(0,0,0,.7) }
 .sheet-head { display:flex; align-items:center; gap:10px; padding:20px 20px 12px 24px }
 .sheet-head h2 { font-size:17px }
 .sheet-head .figures { margin-right:auto; font-size:12.5px }
-.sheet-filters { display:grid; grid-template-columns:auto minmax(0,1fr) minmax(0,170px) minmax(0,170px); gap:8px; padding:0 24px 14px; border-bottom:1px solid var(--line) }
+.sheet-filters { display:grid; grid-template-columns:auto minmax(0,1fr) repeat(3,minmax(0,152px)); gap:8px; padding:0 24px 14px; border-bottom:1px solid var(--line) }
+.sheet-filters:has(#prompt-collection[hidden]) { grid-template-columns:auto minmax(0,1fr) repeat(2,minmax(0,152px)) }
 .sheet-filters input,.sheet-filters select { height:var(--h-tool); font-size:13px }
 .sheet-filters input { border-radius:999px; padding:0 14px }
 #prompt-list { list-style:none; margin:0; padding:14px 24px 24px; overflow:auto; display:grid; gap:8px; align-content:start;
@@ -578,9 +681,15 @@ body.score-expanded { overflow:hidden }
 .prompt-edit input { height:var(--h-tool); font-size:13px }
 .prompt-edit-actions { grid-column:1/-1; display:flex; gap:8px }
 .danger { color:var(--alarm) }
+@media (max-width:880px) {
+  #prompt-library .sheet-filters { grid-template-columns:repeat(3,minmax(0,1fr)) }
+  .sheet-filters input { grid-column:span 2 }
+  .sheet-filters:has(#prompt-collection[hidden]) #prompt-family { grid-column:span 2 }
+}
 @media (max-width:640px) {
-  .sheet-filters { grid-template-columns:minmax(0,1fr) minmax(0,1fr) }
-  .sheet-filters .segment,.sheet-filters input { grid-column:1/-1 }
+  #prompt-library .sheet-filters { grid-template-columns:minmax(0,1fr) minmax(0,1fr) }
+  .sheet-filters .segment,.sheet-filters input,#prompt-collection { grid-column:1/-1 }
+  .sheet-filters:has(#prompt-collection[hidden]) #prompt-family { grid-column:auto }
   .prompt { grid-template-columns:minmax(0,1fr) }
   .prompt-actions { justify-self:start }
   .prompt-edit { grid-template-columns:minmax(0,1fr) }
@@ -706,3 +815,20 @@ body.score-expanded { overflow:hidden }
 /* Musical time, ABC and shell commands always read from left to right. */
 [dir="rtl"] select { background-position:left 15px center }
 [dir="rtl"] :is(.track, #seek-score, #timeline, pre, code) { direction:ltr }
+#launch-flash, #launch-step { display:grid; gap:12px; min-width:0 }
+#step-install { white-space:normal; overflow-wrap:anywhere; user-select:text }
+#flash-sampling { min-width:0; margin:0; padding:0; border:0 }
+
+/* Pair the four ACE-Step recipe fields below the selected model. */
+#launch-step {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+#launch-step label, #launch-step select { min-width: 0; width: 100% }
+#launch-step > :is(p, code) { grid-column: 1 / -1; margin: 0 }
+#launch-step code { overflow-wrap: anywhere }
+@media (max-width: 465px) {
+  #launch-step { grid-template-columns: 1fr }
+}
+.song-title, .song-caption, #song-caption, #song-lyrics { unicode-bidi:plaintext }

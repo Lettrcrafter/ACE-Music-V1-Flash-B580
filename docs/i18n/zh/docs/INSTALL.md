@@ -45,7 +45,7 @@ irm https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/latest/download/ins
 
 然后运行 `acemusic run "Warm jazz piano" -o piano.flac`。脚本位于 [install.sh](../../../../src/tools/install.sh) 和 [install.ps1](../../../../src/tools/install.ps1)；它们会用已发布的校验和验证下载文件，且不会修改 PATH 或 shell 启动文件。
 
-桌面客户端位于 `src/desktop/`，复用现有网页。CLI 和桌面客户端共用一个 Rust 服务和一个由 uv 管理的 Python 环境。原生安装、首次启动、支持的平台和开发构建方法，见[桌面端与环境设置](desktop.md)。
+桌面客户端位于 `src/desktop/`，复用现有网页。CLI 和桌面客户端共用一个 Rust 服务和一组由 uv 管理的 Python 环境。原生安装、首次启动、支持的平台和开发构建方法，见[桌面端与环境设置](desktop.md)。
 
 以下步骤面向从源码开发的开发者。
 
@@ -148,9 +148,61 @@ powershell -ExecutionPolicy Bypass -File src/tools/install.ps1 -Rollback
 
 ## 模型
 
+在 Apple 芯片的 Mac 上，Flash、ACE-Step 1.0、1.5 和 YuE2 共用 MLX 环境。源码安装只需 `--extra mlx`，下文各模型的 Torch 依赖仅用于 PyTorch 路径。切换后端直接复用原版权重，无需转换或重复下载。SheetSage2 继续使用独立环境。
+
+在 MLX 自动模式下，ACE-Step 1.5 的 0.6B 语言模型使用 8 位投影层。统一内存低于 24 GiB 时，1.5 分阶段运行。4B 语言模型和 YuE2 在至少 16 GiB 时使用 8 位，小于 16 GiB 则使用 4 位。内存分界为估算值。可用 `--bits 4`、`--bits 8` 或 `--bits 16` 手动指定。量化在内存中完成，音频模型和磁盘文件保持原样。ACE-Step 1.0 没有音乐语言模型。用 `--backend pytorch` 可指定 PyTorch。在 Linux NVIDIA 上，如果已安装 vLLM 环境、可用显存至少 24 GiB，且未手动指定设备或分阶段加载，1.5 可自动使用 vLLM。其余 PyTorch 配置默认使用 Transformers。C++ 和 GGUF 仍限 Flash 使用。
+
 所有后端共用一个模型目录：优先使用已保存的设置；未设置时，源码目录中使用 `models/`，软件包安装使用 `~/.local/share/acemusic/models/`。`--models` 可覆盖该设置。你也可以在页面的“文件夹”设置中指定该目录。
 
 要明确指定模型组和 LM 精度，请先启动服务，再生成歌曲：
+
+Flash 默认使用 16 步 midpoint。翻唱需要转谱时，可在首次设置中勾选 SheetSage2 和 MERT，也可运行以下命令。
+
+```sh
+acemusic download --sheetsage2
+acemusic setup --sheetsage2
+```
+
+YuE2 整曲生成后即可播放。创作时可选择旋律与和弦、仅旋律，或跳过 ABC 直接生成。速度、调性和拍号可以写在描述里。
+
+```sh
+acemusic setup --model yue2
+acemusic service start --model yue2
+```
+
+[YuE2 权重](https://github.com/multimodal-art-projection/YuE/blob/main/MODEL_LICENSE)采用 CC BY-NC 4.0，个人创作者另有作品变现许可。PyTorch 源码安装可在原有同步命令中增加 `--extra yue2`。手动安装的设备专用 PyTorch 可以保留，缺少 tiktoken 时单独补装。SheetSage2 沿用独立的 Python 3.11 环境。
+
+可选模型的目标时长留空或填 `-1` 即为自动。YuE2 生成到音乐结束标记为止，最长 360 秒。ACE-Step 1.5 先由语言模型规划时长，再每秒生成 5 个音乐码。ACE-Step 1.0 根据种子在 30 到 240 秒之间随机选择时长。可以设置最大长度，也可以直接填写固定秒数。
+
+**ACE-Step 1.5（可选）**
+
+在桌面端 Setup 里可以单独安装 ACE-Step 1.5，也可以与 Flash 一起安装。默认使用 4B LM、4B（XL）SFT DiT、共享文本编码器和官方 VAE，首次下载约 18.58 GiB。
+
+社区版 [ScragVAE](https://huggingface.co/scragnog/Ace-Step-1.5-ScragVAE) 可在 Setup 中选装。使用命令行时，在 `setup` 和 `service start` 后都加上 `--step-vae scragvae`。两个版本分目录存放，安装后可在设置页切换，也可以用 `--step-vae official` 切回官方版。
+
+Setup 从 Hugging Face 下载所选权重。使用 PyTorch 时为 1.5 的各个规格准备同一套独立环境。各环境复用 uv 缓存。用户手动指定的 Python 只做检查，不自动修改。PyTorch 源码安装可在原有同步命令中增加 `--extra step15`。以下命令可以预览下载量、安装并启动服务。
+
+```sh
+acemusic download --model ace-step-1.5 --dry-run --json
+acemusic setup --model ace-step-1.5
+acemusic service start --model ace-step-1.5
+```
+
+小语言模型用 `--step-lm 0.6B`。安装时可以重复指定 `--step-dit`，可选 `turbo`、`sft`、`xl-turbo`、`xl-sft`。服务一次加载一个 DiT。Turbo 用 8 步，关闭引导。SFT 用 50 步，引导强度为 7。LM 关闭 CFG。支持 10 到 600 秒的整数时长，留空时由 LM 自动决定。生成 ABC 乐谱和从切点重新生成需要 Flash。
+
+翻唱时，把曲库里的歌拖到「参考歌曲」，或运行 `acemusic run "jazz" --cover song.wav`。ACE-Step 1.5 直接从原曲提取 5 Hz 音乐码，跳过 LM，无需转谱。Flash 和 YuE2 跟随原曲的 ABC 乐谱。如果原曲没有乐谱，可在安装向导中选装 SheetSage2 转谱。ACE-Step 1.0 暂不支持翻唱。
+
+ACE-Step 1.5 可在创作页打开流式试听。CLI 默认流式，使用 `--whole-song` 可改为整曲解码。短歌可能只有一包。1.5 选择 `--staged` 后会先生成全部音乐码，再加载 DiT 分窗解码。
+
+**ACE-Step 1.0（可选）**
+
+在 Setup 勾选，或从设置重新进入 Setup 补装。约需 7.71 GiB 权重。使用 PyTorch 时有独立环境，源码安装加上 `--extra step15 --extra step10`。1.0 没有音乐 LM，由文本编码器和 DiT 整曲生成，支持 10 至 240 秒。歌词采用简化处理，中文转带声调拼音。
+
+```sh
+acemusic download --model ace-step-1.0 --dry-run --json
+acemusic setup --model ace-step-1.0
+acemusic service start --model ace-step-1.0
+```
 
 ```sh
 acemusic service start --models /path/to/models --backend mlx --bits 4
@@ -164,6 +216,10 @@ MLX 和 PyTorch/vLLM 也支持通过 `--target`、`--drafter`、`--dit` 和 `--d
 | `drafter/` | 用于加速语言模型的 DSpark 草稿模型 |
 | `dit/` | DiT 及其文本分词器 |
 | `decoder/` | 音频解码器 |
+| `step10/` | ACE-Step 1.0 UMT5, DiT, MusicDCAE, vocoder |
+| `step15/` | ACE-Step 1.5 LM, DiT, Qwen3-Embedding, VAE |
+| `yue2/`, `yue2/vae/` | YuE2 音频模型、分词表和已校验的推理代码 |
+| `sheetsage2/` | 可选的转谱模型和环境 |
 | `gguf/` | 转换后供 C++ 后端使用的文件 |
 
 在 Apple 芯片上，MLX 使用完整的 `drafter/`。在 NVIDIA 上，默认 vLLM 配置只使用语言模型生成歌曲。若要启用可选的草稿模型加速，请运行 `acemusic setup --with-drafter`。配置过程会在本地基于完整草稿模型准备音乐词表，并在下次自动启动服务时，为匹配的语言模型启用它。经审查的发布版本在 `drafter/` 中提供了 BF16 草稿模型，供这些精度的目标语言模型使用。

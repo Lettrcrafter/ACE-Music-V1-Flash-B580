@@ -1,7 +1,7 @@
 """Flow-ODE sampling for the DiT.
 
-``steps`` is the number of network forwards per chunk for every sampler, so the two
-samplers are drop-in comparable. Both run here on the ``(x0, eps)`` state pair.
+``steps`` counts network forwards here. The caller converts solver intervals
+to that budget. All solvers operate on the ``(x0, eps)`` state pair.
 """
 
 import math
@@ -10,7 +10,7 @@ from collections.abc import Callable
 import torch
 from torch import Tensor
 
-FLOW_SAMPLERS = ("euler", "ab3")
+FLOW_SAMPLERS = ("euler", "ab3", "midpoint")
 
 
 def euler_times(steps: int, shift: float) -> Tensor:
@@ -127,6 +127,18 @@ def flow_sample(
     """
 
     _check_flow_sampler(sampler, steps)
+    if sampler == "midpoint":
+        if steps % 2:
+            raise ValueError("midpoint requires an even number of forward passes")
+        times = euler_times(steps // 2, shift).tolist()
+        x0, eps = torch.zeros_like(noise), noise
+        for start, end in zip(times, times[1:]):
+            state = (1 - start) * x0 + start * eps
+            first = predict(x0, eps, start).float()
+            # Reconstruct the half step from the same state pair as AB3 startup.
+            middle = predict(state - start * first, state + (1 - start) * first, (start + end) / 2).float()
+            x0, eps = state - start * middle, state + (1 - start) * middle
+        return x0
     if sampler == "euler":
         return euler_sample(predict, noise, euler_times(steps, shift))
     return ab3_sample(predict, noise, euler_times(steps - 1, shift))

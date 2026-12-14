@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>ACE Music</title>
   <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="model-picker.css">
 </head>
 <body>
   <header class="top">
@@ -99,17 +100,81 @@
             <input dir="ltr" id="models" type="text" spellcheck="false" autocomplete="off">
             <button id="browse" type="button" class="secondary" data-text="browse"></button>
           </div>
+          <fieldset id="components">
+            <legend data-text="step.models"></legend>
+            <div class="model-picker">
+              <label class="model-tile">
+                <input type="checkbox" id="flash" aria-label="ACE Music V1 Flash" checked aria-controls="flash-options">
+                <span class="model-face"><img src="logo.jpg" alt=""><bdi>V1 Flash</bdi></span>
+              </label>
+              <label class="model-tile">
+                <input type="checkbox" id="yue2">
+                <span class="model-face"><img class="yue-mark" src="yue-mark.svg" alt=""><bdi>YuE2</bdi></span>
+              </label>
+              <label class="model-tile">
+                <input type="checkbox" id="step15" aria-controls="step-options">
+                <span class="model-face"><img src="ace-step.png" alt=""><bdi>ACE-Step 1.5</bdi></span>
+              </label>
+              <label class="model-tile">
+                <input type="checkbox" id="step10">
+                <span class="model-face"><img class="legacy-mark" src="ace-step.png" alt=""><bdi>ACE-Step 1.0</bdi></span>
+              </label>
+              <label class="model-tile">
+                <input type="checkbox" id="sheetsage2" aria-describedby="sheet-info">
+                <span class="model-face"><img src="sheetsage.svg" alt=""><bdi>SheetSage2</bdi></span>
+              </label>
+            </div>
+            <div class="weight-licenses" id="weight-licenses" hidden>
+              <span data-text="models.licenses"></span>
+              <a id="flash-license" href="https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/blob/main/LICENSE"
+                title="ACE Music v1 Flash Community License Agreement" target="_blank" rel="noopener noreferrer">Flash</a>
+              <a id="yue2-license" href="https://huggingface.co/m-a-p/YuE2-3B/blob/main/LICENSE"
+                title="YuE2-3B + YuE2-Vae · CC BY-NC 4.0" target="_blank" rel="noopener noreferrer">YuE2</a>
+              <a id="step15-license" href="https://opensource.org/license/mit"
+                title="ACE-Step 1.5 · MIT" target="_blank" rel="noopener noreferrer">ACE-Step 1.5</a>
+              <a id="step10-license" href="https://www.apache.org/licenses/LICENSE-2.0"
+                title="ACE-Step 1.0 · Apache 2.0" target="_blank" rel="noopener noreferrer">ACE-Step 1.0</a>
+              <a id="sheet-license" href="https://creativecommons.org/licenses/by-nc/4.0/"
+                title="SheetSage2 + MERT · CC BY-NC 4.0" target="_blank" rel="noopener noreferrer">SheetSage2 + MERT</a>
+              <a id="scrag-license" href="https://opensource.org/license/mit"
+                title="ScragVAE · MIT" target="_blank" rel="noopener noreferrer">ScragVAE</a>
+            </div>
+            <dl class="model-guide">
+              <dt><bdi>Flash</bdi></dt><dd data-text="models.guide_flash"></dd>
+              <dt><bdi>YuE2</bdi></dt><dd data-text="models.guide_yue2"></dd>
+            </dl>
+            <div id="step-options" hidden>
+              <div class="pills"><span data-text="models.lm"></span>
+                <label class="pill"><input type="radio" name="step-lm" value="0.6B"><span>0.6B</span></label>
+                <label class="pill"><input type="radio" name="step-lm" value="4B" checked><span>4B</span></label>
+              </div>
+              <div class="pills"><span data-text="models.step_size"></span>
+                <label class="pill"><input type="radio" name="step-size" value="2B"><span>2B</span></label>
+                <label class="pill"><input type="radio" name="step-size" value="4B" checked><span>4B (XL)</span></label>
+              </div>
+              <div class="pills"><span data-text="models.step_variant"></span>
+                <label class="pill"><input type="radio" name="step-variant" value="turbo"><span>Turbo</span></label>
+                <label class="pill"><input type="radio" name="step-variant" value="sft" checked><span>SFT</span></label>
+              </div>
+              <div class="pills"><span>VAE</span>
+                <label class="pill"><input type="radio" name="step-vae" value="official" checked><span data-text="models.official"></span></label>
+                <label class="pill"><input type="radio" name="step-vae" value="scragvae"><span data-text="models.scragvae"></span></label>
+              </div>
+            </div>
+            <p id="sheet-info" class="hint" data-text="models.sheet" hidden></p>
+            <p id="third-party" class="hint" data-text="models.third" hidden></p>
+          </fieldset>
           <dl id="models-status" class="rows"></dl>
         </div>
         <ul id="models-notes" class="notes"></ul>
         <div class="card" id="download-card" hidden>
           <div class="headline">
-            <h2 data-text="download.title"></h2>
+            <h2 id="download-title" data-text="download.title"></h2>
             <span id="download-size" class="tag"></span>
           </div>
           <p id="download-text" class="dim"></p>
           <div id="download-choices">
-            <div class="pills">
+            <div class="pills" id="source-choices">
               <label class="pill"><input type="radio" name="source" value="huggingface"><span>Hugging Face</span></label>
               <label class="pill"><input type="radio" name="source" value="modelscope"><span data-text="download.modelscope"></span></label>
             </div>

@@ -161,6 +161,9 @@ async fn handler(State(app): State<Arc<App>>, request: Request) -> Response {
         .await
         .expect("request semaphore stays open");
     let (parts, body) = request.into_parts();
+    if let Some(refused) = super::guard::check(&parts) {
+        return refused;
+    }
     let path = parts.uri.path().to_string();
     let _upload = if path == "/api/library/upload" {
         Some(
@@ -368,6 +371,38 @@ fn dispatch(
             .unwrap()
             .stop(data["id"].as_str().context("Missing profile ID")?)?,
         ("GET", "/api/launch") => app.launch.clone(),
+        ("GET", "/api/models/installed") => {
+            // Recheck the service's directory on demand. A user can add weights
+            // while this process is running. Never accept a path from the page.
+            let root = PathBuf::from(
+                app.settings.lock().unwrap()["models"]
+                    .as_str()
+                    .context("Missing models directory")?,
+            );
+            let found = acemusic::models::inspect(&root, None);
+            let flash = if app.launch["recommended"]["runtime"] == "mlx" {
+                found.mlx_ready(app.launch_options["bits"].as_str())
+            } else {
+                !found.precisions.is_empty()
+            };
+            // Setup may prepare a shared environment on first launch. A quick
+            // switch must already pass the service's runtime checks.
+            let yue2 = found.weights.yue2 && acemusic::addons::check_yue2(&root).is_ok();
+            let step10 = found.weights.step10 && acemusic::addons::check_step10(&root).is_ok();
+            let step15 = if !found.step15.is_empty()
+                && acemusic::runtime::Profile::Step15.preferred().available()
+            {
+                found.step15
+            } else {
+                Vec::new()
+            };
+            json!({
+                "flash": flash && found.dit && found.decoder,
+                "yue2": yue2,
+                "step10": step10,
+                "step15": step15,
+            })
+        }
         // Lets a client tell this service from another program on the same port.
         ("GET", "/api/identity") => {
             json!({"service": "acemusic", "version": env!("CARGO_PKG_VERSION")})
@@ -458,14 +493,53 @@ fn dispatch(
             };
             let models = expand("models")?;
             let audio = expand("audio")?;
-            // A language model is `lm` or one of its quantized folders (a Mac may hold only
-            // `lm-mlx-4bit`).
-            let language_model = acemusic::plan::Precision::ALL
+            let mut launch = data
+                .get("launch")
+                .filter(|value| !value.is_null())
+                .map(acemusic::settings::checked_launch)
+                .transpose()?;
+            // Older clients may only edit the directories or Flash tuning.
+            if let Some(next) = &mut launch {
+                for key in ["model", "step_lm", "step_dit", "step_vae"] {
+                    if next.get(key).is_none()
+                        && let Some(saved) = app.launch["saved"].get(key)
+                    {
+                        next[key] = saved.clone();
+                    }
+                }
+            }
+            let requested = if app.launch["model_source"] == "cli" {
+                &app.launch
+            } else {
+                launch.as_ref().unwrap_or(&app.launch)
+            };
+            let step = acemusic::addons::Step15::from_launch(requested)?;
+            let native = requested["model"] == "yue2";
+            let step10 = requested["model"] == acemusic::addons::STEP10_MODEL;
+            let changing_model = step10 != (app.launch["model"] == acemusic::addons::STEP10_MODEL)
+                || native != (app.launch["model"] == "yue2")
+                || step != acemusic::addons::Step15::from_launch(&app.launch)?;
+            if let Some(recipe) = step {
+                recipe.check(&models)?;
+            } else if step10 {
+                acemusic::addons::check_step10(&models)?;
+            } else if native {
+                acemusic::addons::check_yue2(&models)?;
+            } else if changing_model && app.launch["recommended"]["runtime"] == "mlx" {
+                let found = acemusic::models::inspect(&models, None);
+                if !found.mlx_ready(app.launch_options["bits"].as_str()) {
+                    bail!(
+                        "The models directory must contain an MLX language model, drafter, dit and decoder"
+                    );
+                }
+            } else if !acemusic::plan::Precision::ALL
                 .into_iter()
                 .map(|precision| precision.directory())
                 .chain(acemusic::fetch::MLX_FOLDERS)
-                .any(|name| models.join(name).is_dir());
-            if !language_model || !models.join("dit").is_dir() || !models.join("decoder").is_dir() {
+                .any(|name| models.join(name).is_dir())
+                || !models.join("dit").is_dir()
+                || !models.join("decoder").is_dir()
+            {
                 bail!("The models directory must contain the lm, dit and decoder folders");
             }
             if !app.current_group()?.is_empty() {
@@ -474,11 +548,10 @@ fn dispatch(
             fs::create_dir_all(&audio)?;
             let mut values = json!({"models":crate::service::canonical(models)?,"audio":crate::service::canonical(audio)?});
             // The launch choices are optional: a request without them leaves them as saved.
-            if let Some(launch) = data.get("launch").filter(|value| !value.is_null()) {
-                let checked = acemusic::settings::checked_launch(launch)?;
+            if let Some(checked) = launch {
                 let next_depth = checked["loop_depth"].as_u64().unwrap_or(2);
                 // The existing store restores songs on restart, but never replays its queue.
-                if app.launch["loop_depth"] != next_depth
+                if (changing_model || app.launch["loop_depth"] != next_depth)
                     && app
                         .store
                         .lock()
@@ -487,11 +560,21 @@ fn dispatch(
                         .iter()
                         .any(|job| job.enqueued)
                 {
+                    if changing_model {
+                        bail!("Wait for queued songs to finish before changing models");
+                    }
                     bail!("Wait for queued songs to finish before changing loop depth");
                 }
                 values["launch"] = checked;
             }
-            write_settings(&values)?;
+            if changing_model && app.info.lock().unwrap()["readiness"] == "ready" {
+                // The old directories may have been provided on the command line.
+                let previous = json!({"models":app.launch_options["models"],
+                    "audio":app.launch_options["out"], "launch":app.launch["saved"]});
+                acemusic::settings::ModelSwitch::save(&values, &previous)?;
+            } else {
+                write_settings(&values)?;
+            }
             app.restart.store(true, Ordering::Release);
             app.closing.store(true, Ordering::Release);
             let mut reply = Reply::json(json!({"restarting":true}))?;
@@ -566,9 +649,21 @@ fn dispatch(
             // 202: the reload is accepted at once; /api/info reports readiness as it changes.
             let reloading = app.clone();
             std::thread::spawn(move || {
-                if let Err(error) = reloading.engine().call("initialize", data) {
-                    eprintln!("Model initialization: {error:#}");
-                    reloading.info.lock().unwrap()["readiness"] = json!("failed");
+                match reloading.engine().call("initialize", data) {
+                    // The width that loaded is kept for the next start. A failed reload
+                    // restores the previous width, and that one is what is saved.
+                    Ok(info) => {
+                        if let Some(bits) = mlx_bits(&info["flash_precision"])
+                            && let Err(error) =
+                                acemusic::settings::merge(&json!({"mlx_bits": bits}))
+                        {
+                            eprintln!("Could not save the model precision: {error}");
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("Model initialization: {error:#}");
+                        reloading.info.lock().unwrap()["readiness"] = json!("failed");
+                    }
                 }
             });
             let mut reply = Reply::json(app.info()?)?;
@@ -578,6 +673,16 @@ fn dispatch(
         _ => return session_route(app, method, path, &query, &headers, body, data),
     };
     Reply::json(json)
+}
+
+/// The MLX width (`--bits`) of a precision the language model reports.
+fn mlx_bits(precision: &Value) -> Option<u8> {
+    match precision.as_str()? {
+        "BF16" => Some(16),
+        "8-bit" => Some(8),
+        "4-bit" => Some(4),
+        _ => None,
+    }
 }
 
 /// Session routes follow server.handler; model-only operations delegate to the executor.
@@ -618,7 +723,12 @@ fn session_route(
                 .transpose()?
                 .unwrap_or(0)
                 .max(0) as u64;
-            json!({"events":app.store.lock().unwrap().events(id,since)?,"status":job.public_status()})
+            let store = app.store.lock().unwrap();
+            let mut page = json!({"events":store.events(id,since)?,"status":job.public_status()});
+            if query.get("progress").is_some_and(|v| v == "1") {
+                page["progress"] = json!(store.progress(id));
+            }
+            page
         }
         ("POST", "metrics") => {
             let kind = data["kind"].as_str().unwrap_or("");

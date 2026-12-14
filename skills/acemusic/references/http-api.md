@@ -18,13 +18,14 @@ The service (`acemusic serve`, default `http://127.0.0.1:23765`) is what the pag
 | `GET /api/startup` | `models` (latest loader state per name/path/backend), `models_root`, `warmup` (per-component accumulated worker seconds and status), `hardware` (device/platform, GPUs with memory kind and total/available bytes; null fields are unavailable; Apple available memory is an estimate sampled at startup), `readiness`, `seconds` (reported loading and warmup duration; final when ready). Model states contain `name`, `path`, `backend`, `status` (`loading`, `loaded`, `failed`), measured `seconds` on completion, and `error` on failure. An empty list means no loader measurements have arrived. |
 | `GET /api/service/config` | Read-only launch options (string values), resolved model/audio directories, and available runtime backend/device/precision. Used to check explicit `service start` options when reusing a service; omitted values cannot be confirmed. |
 | `POST /api/shutdown` `{}` | Requests graceful service shutdown (202, `{"shutting_down":true}`); stops new generation admission and runs the same executor/worker cleanup as Ctrl-C. Acceptance is not completion. Subsequent settings writes are rejected so they cannot turn shutdown into a restart. |
+| `GET /api/models/installed` | Checks the active models directory locally. Returns availability flags for `flash`, `step10`, and `yue2`. Each `step15` entry is an installed `[LM, DiT, VAE]` combination. |
 | `GET /api/settings` | `models`, `audio`: the folders in use |
 | `POST /api/settings` `{"models": DIR, "audio": DIR, "launch": {...}}` | Saves the folders and restarts the service on them (202). `launch` is optional and leaves the saved launch choices alone when absent: `{"mode": "auto"}` for the configuration chosen for the GPU, or `{"mode": "manual", ...}` with any of `precision`, `staged`, `low_vram`, `split_vocab`, `decoder_half`. An unknown field or a wrong type is refused. `GET /api/launch` reports the recommendation and what was applied. |
 | `GET /api/desktop` | `close_to_tray`: what closing the desktop window does |
 | `POST /api/desktop` `{"close_to_tray": BOOL}` | Saves it to the settings file; the service is not restarted |
 | `GET /api/update` | `current` (this version), `auto` (check at start), `skipped` (a version the user skipped, or null), `checked` (whether this service has asked since it started); after a check also `latest`, `available`, `url` (the release page), `notes` and `error`. Does not reach the network |
 | `POST /api/update` `{"auto": BOOL, "skip": VERSION \| null, "check": true}` | Saves `auto` and `skip` to the settings file; with `check: true` asks GitHub for the newest release (the release's `latest.json`, else the latest-release API) and returns the new status |
-| `POST /api/model/initialize` `{"weight_bits": 4 \| 8 \| 16}` | Reloads the language model at another precision (MLX backend only; 202) |
+| `POST /api/model/initialize` `{"weight_bits": 4 \| 8 \| 16}` | Reloads the language model at another precision (MLX backend only; 202); the next start keeps it |
 
 ## Performance profile
 
@@ -57,7 +58,8 @@ Sample counts distinguish actual attempts from resolved work, which includes uns
 | `seed` | Integer; missing or negative draws one |
 | `abc` | `true`: write a score before the music |
 | `music` | `false`: score only |
-| `score` | An ABC score to follow instead of writing one (a cover); sets `abc`, and its tempo, key and metre go into the plan |
+| `score` | ABC input for Flash or YuE2. Flash also uses its tempo, key and metre in the plan |
+| `reference_id` | ACE-Step 1.5 only. Full ID of a completed library recording with audio |
 | `bpm`, `keyscale`, `timesignature` | Replace the plan's values (`keyscale` like `B♭ major`, `timesignature` the beats per bar) |
 | `streaming` | `false`: render the audio once at the end |
 | `batch` | Number of songs, with seeds `seed`, `seed+1`, … |
@@ -80,6 +82,8 @@ Sample counts distinguish actual attempts from resolved work, which includes uns
 A song's `status` is `created`, `queued`, `running`, `pausing`, `paused`, `stopped`, `complete` or `failed`.
 
 ## Following a song
+
+Add `&progress=1` to the events URL for a live `progress` snapshot. Use `current / total` within each `stage` (`first_window` or `music` for token counts, `dit` for steps per pass). Show only the count when `total` is null. The snapshot can be null and never advances the event cursor.
 
 `GET /api/sessions/{id}/events?since=N` returns `{"events": [...], "status"}`, at most 256 events from number N. Poll with the count you have. Each event has `event`, `seq` and `elapsed` (seconds since the song started) and:
 
@@ -105,11 +109,11 @@ latest snapshot of any active pass. Retained prefixes on resume are excluded fro
 
 | Request | Reply |
 | --- | --- |
-| `GET /api/sessions?q=&offset=&workspace=&playlist=&sort=newest` | `{"sessions": [20 rows], "more"}`; each row has `id`, `title`, `caption`, `status`, `seconds`, `updated`, `seed`, `rating`, `workspace` |
+| `GET /api/sessions?q=&offset=&workspace=&playlist=&sort=newest` | `{"sessions": [20 rows], "more"}` with `id`, `title`, `caption`, `status`, `seconds`, `updated`, `seed`, `rating`, `workspace`. A queued song left outside the queue after restart also has `"orphaned": true`. Add `source=1` to include a `source` object in each row. Uploads return `{"upload": true}` without the filename. Generated songs return `model` and any recorded `step_lm`, `step_dit` and `step_vae` values. |
 | `POST /api/library/upload` (body: the audio file; headers `X-Filename`, `X-Workspace`, URL-encoded) | A new song with only audio; title, description and lyrics come from the file's tags |
 | `GET /api/library` | Workspaces and playlists |
 | `POST /api/library` `{"action": …}` | `create_workspace` / `create_playlist` `{name}`, `rename_…` `{id, name}`, `delete_…` `{id}`, `add_song` / `remove_song` `{id, song}` |
-| `POST /api/library` `{"action":"delete_song","id":…}` | Permanently deletes the song, its library files and all playlist entries. Wait until generation has finished or paused. |
+| `POST /api/library` `{"action":"delete_song","id":…}` | Permanently deletes the song, its library files and all playlist entries. Wait until generation has finished or paused. An orphaned song can be deleted by ID even if its details cannot be opened. |
 | `GET /examples.json` | The 200 example prompts: `id`, `language`, `family`, `style`, `caption`, `lyrics` |
 | `GET /api/prompts` | `{"prompts": [...]}`: saved prompts, newest first; each has `id` (`m…`), `name`, `caption`, `lyrics`, `language`, `style`, `created` |
 | `POST /api/prompts` `{"action": …}` | `save` `{caption, lyrics, name, language, style}` (the same description and lyrics return the prompt already saved), `update` `{id, …fields}`, `delete` `{id}` |
@@ -122,4 +126,4 @@ latest snapshot of any active pass. Retained prefixes on resume are excluded fro
 | `GET /api/cover` | SheetSage2: `ready`, `folder`, `device`, `error` |
 | `POST /api/cover/setup` `{"folder": DIR}` | Checks a SheetSage2 folder (`SheetSage2/`, `MERT-v2-FullSong/`, `.venv/`) and saves it when it works |
 
-A cover is `POST /api/sessions` with the score of another song as `score`, and that song's length as `duration`.
+Check `GET /api/info` before posting to `/api/sessions`. For ACE-Step 1.5 use `reference_id` and omit `score` and `abc`. The server reads the recording and infers its length. For Flash or YuE2 send the source's `score` and `duration` (whole seconds up to 360 for YuE2). ACE-Step 1.0 does not support covers.

@@ -23,6 +23,7 @@ let problem = null;         // why the start stopped, as the native side reporte
 let lastLine = '';          // the latest line of the setup log
 let started = 0;            // when the current launch began, for the elapsed time
 let reached = 0;            // the furthest step the user has seen
+let tuningChanged = false;
 let onboarding = null;      // what the native side found: computer, recommendation, saved settings
 let inspection = null;      // what the chosen models folder holds
 // On Apple silicon only streamed or staged is chosen: MLX quantizes the language model
@@ -141,6 +142,7 @@ function applyLanguage() {
   $('language').value = language;
   $('language').setAttribute('aria-label', t('language'));
   $('token').placeholder = t('download.token');
+  $('sheetsage2').title = t('models.sheet');
   $('models').placeholder = t('models.placeholder');
   if (onboarding) {
     showHardware();
@@ -281,7 +283,7 @@ function showPlan() {
   $('plan-text').textContent = same
     ? t(`plan.recommended${chip}`, { tier: plan.tier })
     : t(`plan.yours${chip}`, { tier: plan.tier, precision: plan.precision.toUpperCase(), generation: generation(plan.staged) });
-  fact(facts, t('choice.precision'), t(mlx() ? 'precision.mlx' : `precision.${chosen.precision}`));
+  fact(facts, t('choice.precision'), mlx() ? t('precision.mlx', { bits: mlxBits() }) : t(`precision.${chosen.precision}`));
   fact(facts, t('choice.generation'), t(chosen.staged ? 'generation.staged' : 'generation.streamed'));
   if (!mlx()) fact(facts, t('choice.memory'), switches.length ? switches.join(t('separator')) : t('switch.none'));
   if (same) {
@@ -318,51 +320,104 @@ function fillPrecisions() {
 
 // ---- model files ----
 
+function stepChoices() {
+  if (!$('step15').checked) return {};
+  const prefix = radio('step-size') === '4B' ? 'xl-' : '';
+  return { step_lm: radio('step-lm'), step_dit: prefix + radio('step-variant'), step_vae: radio('step-vae') };
+}
+
+// The scan accounts for an existing checkpoint of a different width.
+// With an empty folder, download the last selected width or the default.
+function mlxBits() {
+  return inspection?.mlx_bits ?? onboarding.settings?.mlx_bits ?? 4;
+}
+
 function showModels() {
   const list = $('models-status');
   const notes = $('models-notes');
   list.replaceChildren();
   notes.replaceChildren();
-  // MLX starts at 4 bits, from lm-mlx-4bit or from the full-precision lm, and always
-  // decodes with the draft model. Other runtimes need one of the lm folders.
-  const lm = mlx()
-    ? Boolean(inspection?.precisions.includes('bf16') || inspection?.mlx?.includes('int4'))
-    : Boolean(inspection?.precisions.length);
-  const ready = Boolean(inspection?.complete) && lm && (!mlx() || inspection.drafter);
+  const lm = mlx() ? Boolean(inspection?.mlx_bits) : Boolean(inspection?.precisions.length);
+  const flash = $('flash').checked;
+  const step = stepChoices();
+  const matchesStep = ([lm, dit, vae]) => lm === step.step_lm && dit === step.step_dit && vae === step.step_vae;
+  const stepReady = inspection?.step15.some(matchesStep);
+  $('step-options').hidden = !step.step_lm;
+  const native = $('yue2').checked;
+  const step10 = $('step10').checked;
+  const sheet = $('sheetsage2').checked;
+  // Keep the displayed rows and the Start button on the same selection.
+  const extras = [];
+  if (native) {
+    extras.push(['YuE2', inspection?.weights.yue2, inspection?.yue2]);
+  }
+  if (step.step_lm) extras.push(['ACE-Step 1.5', inspection?.weights.step15.some(matchesStep), stepReady]);
+  if (step10) extras.push(['ACE-Step 1.0', inspection?.weights.step10, inspection?.step10]);
+  if (sheet) extras.push(['SheetSage2 + MERT', inspection?.weights.sheetsage2, inspection?.sheetsage2]);
+  const flashReady = !flash || (lm && (!mlx() || inspection.drafter)
+    && inspection.dit && inspection.decoder);
+  const filesFound = flashReady && extras.every(([, present]) => present);
+  const ready = filesFound && extras.every(([, , usable]) => usable);
+  $('third-party').hidden = !sheet && !step.step_lm && !step10 && !native;
+  // Show each license only once, including dependencies of the selected recipe.
+  $('weight-licenses').hidden = !flash && !sheet && !step.step_lm && !step10 && !native;
+  $('flash-license').hidden = !flash;
+  $('step15-license').hidden = !step.step_lm;
+  $('step10-license').hidden = !step10;
+  $('scrag-license').hidden = step.step_vae !== 'scragvae';
+  $('sheet-license').hidden = !sheet;
+  $('sheet-info').hidden = !sheet;
+  $('yue2-license').hidden = !native;
   if (!inspection) {
     note(notes, t('models.none'));
   } else if (!inspection.exists) {
     note(notes, t('models.absent'), 'warning');
   } else {
-    const found = (ok) => [t(ok ? 'models.found' : 'models.missing'), ok ? '' : 'warning'];
-    if (mlx()) {
-      fact(list, t('models.lm'), ...found(lm));
-      fact(list, t('models.drafter'), ...found(inspection.drafter));
-    } else {
-      fact(list, t('models.lm'),
-        lm ? inspection.precisions.map((name) => name.toUpperCase()).join(' · ') : t('models.missing'),
-        lm ? '' : 'warning');
+    // File detection is independent of the managed runtime on a new computer.
+    const found = (present, usable = present) => {
+      if (!present) return [t('models.missing'), 'warning'];
+      return usable ? [t('models.found'), ''] : [t('models.runtime'), 'warning'];
+    };
+    if (flash) {
+      if (mlx()) {
+        fact(list, t('models.lm'), ...found(lm));
+        fact(list, t('models.drafter'), ...found(inspection.drafter));
+      } else {
+        fact(list, t('models.lm'),
+          lm ? inspection.precisions.map((name) => name.toUpperCase()).join(' · ') : t('models.missing'),
+          lm ? '' : 'warning');
+      }
+      fact(list, t('models.dit'), ...found(inspection.dit));
+      fact(list, t('models.decoder'), ...found(inspection.decoder));
+      if (!lm) note(notes, t(mlx() ? 'models.lm.none.mlx' : 'models.lm.none'), 'warning');
+      if (mlx() && !inspection.drafter) note(notes, t('models.drafter.none'), 'warning');
+      const wanted = onboarding.recommended && !mlx() ? formChoices().precision : null;
+      if (wanted && inspection.loads && inspection.loads !== wanted) {
+        note(notes, inspection.loads === 'bf16'
+          ? t('models.oversize', { wanted: wanted.toUpperCase() })
+          : t('models.substitute', { wanted: wanted.toUpperCase(), loads: inspection.loads.toUpperCase() }), 'warning');
+      }
     }
-    fact(list, t('models.dit'), ...found(inspection.dit));
-    fact(list, t('models.decoder'), ...found(inspection.decoder));
-    if (!lm) note(notes, t(mlx() ? 'models.lm.none.mlx' : 'models.lm.none'), 'warning');
-    if (mlx() && !inspection.drafter) note(notes, t('models.drafter.none'), 'warning');
-    const wanted = onboarding.recommended && !mlx() ? formChoices().precision : null;
-    if (wanted && inspection.loads && inspection.loads !== wanted) {
-      note(notes, inspection.loads === 'bf16'
-        ? t('models.oversize', { wanted: wanted.toUpperCase() })
-        : t('models.substitute', { wanted: wanted.toUpperCase(), loads: inspection.loads.toUpperCase() }), 'warning');
+    for (const [name, present, usable] of extras) {
+      fact(list, name, ...found(present, usable));
     }
   }
-  $('begin').disabled = !ready;
-  $('begin-hint').textContent = t(ready ? 'begin.hint.ready' : 'begin.hint.models');
+  $('begin').disabled = downloading || !ready;
+  $('begin-hint').textContent = t(ready ? 'begin.hint.ready'
+    : filesFound ? 'begin.hint.runtime' : 'begin.hint.models');
 }
 
+let inspectTimer;
+let scanNumber = 0;
 async function inspect() {
+  clearTimeout(inspectTimer);
+  const scan = ++scanNumber;
   const path = $('models').value.trim();
-  inspection = path
+  const result = path
     ? await invoke('inspect_models', { path, precision: onboarding.recommended && !mlx() ? formChoices().precision : null })
     : null;
+  if (scan !== scanNumber || path !== $('models').value.trim()) return;
+  inspection = result;
   fillPrecisions();
   if (onboarding.recommended) showPlan();
   showModels();
@@ -376,9 +431,25 @@ let asked = 0;              // the latest question to the hub; earlier answers a
 let downloading = false;
 let failure = null;         // why the last download ended, shown until something is changed
 
+// Reuse Flash both on first setup and when returning from Settings. A missing
+// audio model or a new precision still goes through the full download plan.
+function addonsOnly() {
+  if (!$('flash').checked) return true;
+  if (!inspection || inspection.path !== $('models').value.trim()) return false;
+  if (!$('sheetsage2').checked && !$('step15').checked && !$('step10').checked && !$('yue2').checked) return false;
+  if (!(inspection.dit && inspection.decoder)) return false;
+  if (mlx()) return inspection.drafter && Boolean(inspection.mlx_bits);
+  return onboarding.recommended ? inspection.precisions.includes(formChoices().precision) : inspection.precisions.length > 0;
+}
+
 const downloadRequest = () => ({
+  addons_only: addonsOnly(),
   path: $('models').value.trim(),
-  precision: onboarding.recommended && !mlx() ? formChoices().precision : null,
+  precision: mlx() ? (mlxBits() === 16 ? 'bf16' : `int${mlxBits()}`) : onboarding.recommended ? formChoices().precision : null,
+  yue2: $('yue2').checked,
+  step10: $('step10').checked,
+  ...stepChoices(),
+  sheetsage2: $('sheetsage2').checked,
   source: radio('source') || 'auto',
   token: $('token').value.trim() || null,
 });
@@ -388,9 +459,12 @@ const amount = (bytes) => (bytes < 2 ** 30 ? `${Math.round(bytes / 2 ** 20)} MiB
 
 // A failure is {kind, message} from the native side, or anything else as text.
 function showOffer(error = failure) {
-  const size = (bytes) => `${gib(bytes).toFixed(1)} GiB`;
+  const runtimeOnly = offer?.needs_install && !offer.remaining_bytes;
+  $('download-title').textContent = t(runtimeOnly ? 'download.runtime' : 'download.title');
   const kind = error?.kind || (error ? 'other' : null);
   const hubName = (error?.source || radio('source')) === 'modelscope' ? t('download.modelscope') : 'Hugging Face';
+  // A complete local installation can go straight to Start.
+  $('download-card').hidden = Boolean(offer && !offer.remaining_bytes && !offer.needs_install && !error && !downloading);
   $('download-error').hidden = !error;
   $('download-error-text').textContent = error ? t(`download.error.${kind}`, { hub: hubName }) : '';
   $('download-error-detail').textContent = error ? (error.message ?? String(error)) : '';
@@ -399,18 +473,20 @@ function showOffer(error = failure) {
     $('token-row').hidden = false;
     if (kind === 'private') $('token').focus();
   }
-  $('download').disabled = !offer || offer.remaining_bytes === 0;
+  $('download').disabled = !offer || (!offer.remaining_bytes && !offer.needs_install);
+  $('download').textContent = t(runtimeOnly ? 'download.runtime' : offer?.needs_install ? 'download.install' : 'download.begin');
   if (!offer) {
     $('download-size').textContent = '';
     $('download-text').textContent = error ? t('download.unavailable') : t('download.asking');
     return;
   }
   setRadio('source', offer.source);
-  $('download-size').textContent = size(offer.bytes);
+  $('source-choices').hidden = addonsOnly();
+  $('download-size').textContent = offer.remaining_bytes ? amount(offer.remaining_bytes) : '';
   $('download-text').textContent = offer.remaining_bytes === 0
     ? t('download.complete', { path: offer.path })
     : t(offer.remaining_bytes < offer.bytes ? 'download.partly' : 'download.offer',
-      { folders: offer.folders.join(t('separator')), path: offer.path, remaining: size(offer.remaining_bytes) });
+      { folders: offer.folders.join(t('separator')), path: offer.path, remaining: amount(offer.remaining_bytes) });
 }
 
 async function askOffer() {
@@ -433,7 +509,7 @@ function showDownloading(on) {
   downloading = on;
   $('download-choices').hidden = on;
   $('download-progress').hidden = !on;
-  ['models', 'browse'].forEach((id) => { $(id).disabled = on; });
+  ['models', 'browse', 'components'].forEach((id) => { $(id).disabled = on; });
   if (on) $('begin').disabled = true;
 }
 
@@ -442,6 +518,7 @@ let marks = [];             // (time, bytes) of the last polls, for the rate
 function downloadMessage(progress) {
   if (!progress.bytes) return t('download.connecting');
   const now = Date.now();
+  if (marks.length && progress.bytes_done < marks[marks.length - 1][1]) marks = [];
   marks.push([now, progress.bytes_done]);
   if (marks.length > 12) marks.shift();
   const [then, before] = marks[0];
@@ -460,7 +537,7 @@ async function followDownload() {
   const { progress } = status;
   if (status.running) {
     $('download-bar').style.width = `${progress.bytes ? (100 * progress.bytes_done) / progress.bytes : 0}%`;
-    $('download-message').textContent = downloadMessage(progress);
+    $('download-message').textContent = status.installing || downloadMessage(progress);
     setTimeout(() => followDownload().catch((error) => { showDownloading(false); showOffer(error); }), 500);
     return;
   }
@@ -493,11 +570,34 @@ $('download-stop').addEventListener('click', () => invoke('stop_download'));
 const changed = () => { failure = null; askOffer(); };
 document.querySelectorAll('input[name="source"]').forEach((input) => input.addEventListener('change', changed));
 $('token').addEventListener('change', changed);
+$('components').addEventListener('change', (event) => {
+  // Keep one playable family selected, including on a fresh installation.
+  if (!$('flash').checked && !$('step15').checked && !$('step10').checked && !$('yue2').checked) {
+    $(event.target.id === 'flash' ? 'step15' : 'flash').checked = true;
+  }
+  showModels();
+  changed();
+});
 
 async function showWizard() {
+  tuningChanged = false;
   onboarding = await invoke('onboarding_state');
   reached = 0;
   $('models').value = onboarding.settings.models || '';
+  const installed = onboarding.models;
+  const launch = onboarding.settings.launch || {};
+  const request = new URLSearchParams(location.search);
+  const dit = request.get('step_dit') || launch.step_dit || 'xl-sft';
+  const explicit = request.has('step_lm') || ['flash', 'yue2', 'step10'].includes(request.get('add'));
+  $('step10').checked = request.get('add') === 'step10' || (!explicit && launch.model === 'ace-step-1.0');
+  $('step15').checked = request.has('step_lm') || (!explicit && launch.model === 'ace-step-1.5');
+  $('yue2').checked = request.get('add') === 'yue2' || (!explicit && launch.model === 'yue2');
+  $('flash').checked = !$('step15').checked && !$('step10').checked && !$('yue2').checked;
+  setRadio('step-lm', request.get('step_lm') || launch.step_lm || '4B');
+  setRadio('step-vae', request.get('step_vae') || launch.step_vae || 'official');
+  setRadio('step-size', dit.startsWith('xl-') ? '4B' : '2B');
+  setRadio('step-variant', dit.endsWith('turbo') ? 'turbo' : 'sft');
+  $('sheetsage2').checked = request.get('add') === 'sheet' || Boolean(installed?.sheetsage2 && onboarding.settings.managed_sheet);
   $('choice-precision').hidden = mlx();
   $('choice-memory').hidden = mlx();
   fillPrecisions();
@@ -512,7 +612,7 @@ async function showWizard() {
   }
   showHardware();
   showPlan();
-  go('computer');
+  go(location.hash === '#models' ? 'models' : 'computer');
   await inspect();
   // A download started before the page was reopened is followed again.
   if ((await invoke('download_status')).running) {
@@ -522,9 +622,29 @@ async function showWizard() {
 }
 
 function launchChoices() {
-  if (!onboarding.recommended) return { mode: 'auto' };
+  const saved = onboarding.settings.launch || {};
+  const step = stepChoices();
+  const selectedModels = [
+    $('flash').checked && 'flash',
+    $('yue2').checked && 'yue2',
+    step.step_lm && 'ace-step-1.5',
+    $('step10').checked && 'ace-step-1.0',
+  ].filter(Boolean);
+  const shared = {
+    model: selectedModels.includes(saved.model) ? saved.model : selectedModels[0],
+    step_lm: step.step_lm || saved.step_lm,
+    step_dit: step.step_dit || saved.step_dit,
+    step_vae: step.step_vae || saved.step_vae,
+    loop_depth: saved.loop_depth,
+  };
+  if (!onboarding.recommended) return { mode: 'auto', ...saved, ...shared };
+  // Opening the download step directly should preserve hidden tuning values.
+  if (location.hash === '#models' && !tuningChanged) return { mode: 'auto', ...saved, ...shared };
   const chosen = formChoices();
-  return sameChoices(chosen, choicesOf(onboarding.recommended)) ? { mode: 'auto' } : { mode: 'manual', ...chosen };
+  if (sameChoices(chosen, choicesOf(onboarding.recommended))) {
+    return { mode: saved.mode === 'off' ? 'off' : 'auto', ...shared };
+  }
+  return { ...saved, mode: 'manual', ...chosen, ...shared };
 }
 
 document.querySelectorAll('[data-go]').forEach((button) =>
@@ -532,9 +652,20 @@ document.querySelectorAll('[data-go]').forEach((button) =>
 document.querySelectorAll('#steps button').forEach((button) =>
   button.addEventListener('click', () => go(button.parentElement.dataset.step)));
 $('adjust').addEventListener('click', () => { $('choices').hidden = false; $('adjust').hidden = true; });
-$('reset').addEventListener('click', () => { fillForm(choicesOf(onboarding.recommended)); showPlan(); inspect(); });
-$('choices').addEventListener('change', () => { showPlan(); inspect(); });
-$('models').addEventListener('change', inspect);
+$('reset').addEventListener('click', () => { tuningChanged = true; fillForm(choicesOf(onboarding.recommended)); showPlan(); inspect(); });
+$('choices').addEventListener('change', () => { tuningChanged = true; showPlan(); inspect(); });
+// Pasting a folder should refresh the list without waiting for focus to move.
+// Never allow Start or Download to apply the previous directory's result.
+$('models').addEventListener('input', () => {
+  clearTimeout(inspectTimer);
+  ++asked;
+  inspection = offer = failure = null;
+  $('begin').disabled = $('download').disabled = true;
+  $('models-status').replaceChildren();
+  $('models-notes').replaceChildren();
+  $('download-card').hidden = true;
+  inspectTimer = setTimeout(inspect, 250);
+});
 $('browse').addEventListener('click', async () => {
   const folder = await invoke('pick_folder');
   if (folder) {
@@ -543,7 +674,7 @@ $('browse').addEventListener('click', async () => {
   }
 });
 $('begin').addEventListener('click', () =>
-  begin('apply_setup', { models: $('models').value.trim() || null, launch: launchChoices() }));
+  begin('apply_setup', { models: $('models').value.trim() || null, sheetsage2: $('sheetsage2').checked, launch: launchChoices() }));
 $('retry').addEventListener('click', () => begin('begin_setup'));
 $('change').addEventListener('click', () => showWizard().catch((error) => showError(String(error))));
 
@@ -555,7 +686,7 @@ applyLanguage();
     const state = await invoke('onboarding_state');
     const saved = state.settings.language;
     if (Object.hasOwn(STRINGS, saved ?? '') && saved !== language) setLanguage(saved);
-    if (location.hash === '#setup' || (!state.running && !state.settings.onboarded)) {
+    if (['#setup', '#models'].includes(location.hash) || (!state.running && !state.settings.onboarded)) {
       await showWizard();
     } else {
       reached = STEPS.length - 1;

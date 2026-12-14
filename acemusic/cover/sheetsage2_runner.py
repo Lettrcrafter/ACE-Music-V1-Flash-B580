@@ -16,6 +16,7 @@ Both write one JSON object to ``--result`` (default: standard output).
 
 import argparse
 import json
+import shutil
 import subprocess
 import sys
 import time
@@ -52,7 +53,11 @@ def enable_musa():
 
 
 def audio_seconds(path):
-    """Length of the song, read the way SheetSage2 reads audio: FFmpeg through torchaudio."""
+    """Length of the song, read the way SheetSage2 reads audio: FFmpeg through torchaudio.
+
+    ``ffprobe`` is found on the PATH this process was given, which on macOS includes the
+    Homebrew and MacPorts folders even when the app was opened from Finder.
+    """
     try:
         import torchaudio
 
@@ -103,13 +108,25 @@ def main():
         extra = {"base_model_path": str(encoder_dir)} if (encoder_dir / "model.safetensors").is_file() else {}
         model = AutoModel.from_pretrained(str(model_dir), trust_remote_code=True, **extra).eval().to(device)
         loaded = time.perf_counter()
-        output = model.transcribe(str(args.audio), output_dir=str(args.out), melody_only=args.melody_only)
+        source = str(args.audio)
+        kwargs = {}
+        duration = None
+        if not (shutil.which("ffmpeg") and shutil.which("ffprobe")) and (args.root / "ready").is_file():
+            # Flash sends FLAC. The official waveform API also works in GUI
+            # processes that do not have system FFmpeg on PATH.
+            import soundfile as sf
+
+            samples, rate = sf.read(source, dtype="float32", always_2d=True)
+            duration = len(samples) / rate
+            source = samples.T
+            kwargs["sampling_rate"] = rate
+        output = model.transcribe(source, output_dir=str(args.out), melody_only=args.melody_only, **kwargs)
         result = {
             "abc": output.get("abc") or "",
             "abc_error": output.get("abc_error"),
             "warnings": output.get("warnings") or [],
             "device": device,
-            "seconds": audio_seconds(args.audio),
+            "seconds": duration if duration is not None else audio_seconds(args.audio),
             "load_seconds": round(loaded - started, 1),
             "transcribe_seconds": round(time.perf_counter() - loaded, 1),
         }

@@ -78,6 +78,11 @@ impl Launcher {
     }
 
     pub fn probe(&self) -> Result<bool> {
+        Ok(self.running()?.is_some())
+    }
+
+    /// What the music service on the port reports about itself, or None when none listens.
+    fn running(&self) -> Result<Option<Value>> {
         // Whether anything listens is asked first and briefly: Windows takes about two
         // seconds to refuse a closed local port, which is not a service that hangs.
         let listening = self
@@ -89,7 +94,7 @@ impl Launcher {
                 std::net::TcpStream::connect_timeout(address, Duration::from_secs(1)).is_ok()
             });
         if !listening {
-            return Ok(false);
+            return Ok(None);
         }
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(5)))
@@ -105,12 +110,12 @@ impl Launcher {
                 ) {
                     bail!("The selected port is occupied by an unrecognized service");
                 }
-                Ok(true)
+                Ok(Some(info))
             }
             Err(ureq::Error::Io(error))
                 if error.kind() == std::io::ErrorKind::ConnectionRefused =>
             {
-                Ok(false)
+                Ok(None)
             }
             Err(error) => Err(error).context("Could not check the local music service"),
         }
@@ -144,7 +149,11 @@ impl Launcher {
     }
 
     fn prepare(self: &Arc<Self>) -> Result<()> {
-        if self.probe()? {
+        let running = self.running()?;
+        if running
+            .as_ref()
+            .is_some_and(|info| info["readiness"] != "failed")
+        {
             self.line("Connected to the running service; reusing its models.");
             self.progress.lock().unwrap().ready = true;
             return Ok(());
@@ -152,13 +161,17 @@ impl Launcher {
         if !self.cli.is_file() {
             bail!("Missing bundled acemusic program. Build the CLI before the desktop client.");
         }
-        let python = acemusic::runtime::prepare_for_launch(|line| self.line(line))?;
+        if running.is_some() {
+            // Its model processes ended (for example, one was closed in Task Manager) or its
+            // warmup failed. It cannot load the models again by itself but keeps the port,
+            // so stop it through its own shutdown path and start a fresh one.
+            self.line("The running service cannot load its models; restarting it…");
+            self.stop()?;
+        }
+        // The CLI resolves the saved model and reports setup progress. Pinning
+        // ACEMUSIC_PYTHON here would defeat later model changes in Settings.
         self.line("Starting the resident service…");
         let mut command = self.command();
-        if let Some(python) = python {
-            acemusic::runtime::isolate(&mut command);
-            command.env("ACEMUSIC_PYTHON", python);
-        }
         command.args(["service", "start"]);
         // Keep streaming the existing CLI diagnostics. As soon as HTTP is ready,
         // open the music page; its existing UI displays warmup or model-path errors.
@@ -247,8 +260,7 @@ pub fn onboarding(running: bool) -> Value {
     let recommended = acemusic::plan::recommend(&hardware);
     let settings = acemusic::settings::read();
     let models = settings["models"].as_str().map(|folder| {
-        // MLX takes its width from the page, not from a saved precision: the inspection
-        // reports its folders (`lm`, `lm-mlx-4bit`, ...) without a wanted one.
+        // MLX uses the saved page width independently of the manual CUDA precision.
         let mlx = recommended
             .as_ref()
             .is_some_and(|plan| plan.runtime == acemusic::plan::Runtime::Mlx);
@@ -265,6 +277,9 @@ pub fn onboarding(running: bool) -> Value {
         "recommended": recommended,
         "settings": {
             "models": settings["models"],
+            "mlx_bits": acemusic::models::saved_mlx_width(&settings),
+            "managed_sheet": settings["models"].as_str().is_some_and(|folder|
+                settings["sheetsage2"] == serde_json::json!(std::path::Path::new(folder).join("sheetsage2"))),
             "launch": settings["launch"],
             "onboarded": settings["onboarded"] == true,
             "language": settings[crate::menu_text::SETTING],
@@ -276,16 +291,40 @@ pub fn onboarding(running: bool) -> Value {
 pub use acemusic::settings::checked_launch;
 
 /// Save what the setup page chose and mark setup as done.
-pub fn save_setup(models: Option<&str>, launch: &Value) -> Result<()> {
+pub fn save_setup(models: Option<&str>, launch: &Value, sheetsage2: bool) -> Result<()> {
     let mut values = serde_json::json!({"launch": checked_launch(launch)?, "onboarded": true});
     if let Some(folder) = models.filter(|text| !text.trim().is_empty()) {
         let folder = std::path::absolute(folder.trim())?;
         if !folder.is_dir() {
             bail!("No folder at {}", folder.display());
         }
+        let selected = acemusic::addons::Addons {
+            step: acemusic::addons::Step15::from_launch(launch)?,
+            step10: launch["model"] == acemusic::addons::STEP10_MODEL,
+            yue2: launch["model"] == "yue2",
+            ..Default::default()
+        };
+        if selected.any() && selected.needs_install(&folder) {
+            bail!("Complete setup for the selected music model first");
+        }
+        if sheetsage2 {
+            if !acemusic::addons::sheet_ready(&folder) {
+                bail!("Complete the SheetSage2 download and setup first");
+            }
+            values["sheetsage2"] = serde_json::json!(folder.join("sheetsage2"));
+        }
         values["models"] = folder.to_string_lossy().into_owned().into();
     }
-    Ok(acemusic::settings::merge(&values)?)
+    let previous = acemusic::settings::read();
+    let changed = ["model", "step_lm", "step_dit", "step_vae"]
+        .iter()
+        .any(|key| previous["launch"][key] != values["launch"][key]);
+    if changed && previous["onboarded"] == true && previous["models"].is_string() {
+        acemusic::settings::ModelSwitch::save(&values, &previous)?;
+    } else {
+        acemusic::settings::merge(&values)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -353,6 +392,20 @@ mod tests {
         // A service found running belongs to whoever started it: closing leaves it alone.
         assert!(launcher.started.lock().unwrap().is_none());
         assert!(!launcher.owns_service());
+    }
+
+    #[test]
+    fn a_failed_service_is_replaced_rather_than_reused() {
+        let launcher = fixture(r#"{"readiness":"failed"}"#);
+        // The fixture has no CLI to stop and restart it with; it must not be reused.
+        let error = launcher.prepare().unwrap_err().to_string();
+        assert!(
+            error.contains("Missing bundled acemusic program"),
+            "{error}"
+        );
+        let progress = launcher.progress.lock().unwrap();
+        assert!(!progress.ready);
+        assert!(!progress.lines.iter().any(|line| line.contains("reusing")));
     }
 
     #[test]

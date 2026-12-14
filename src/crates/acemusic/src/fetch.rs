@@ -81,6 +81,7 @@ pub struct Hub {
     pub source: Source,
     pub endpoint: String,
     pub repository: String,
+    pub revision: &'static str,
     pub token: Option<String>,
 }
 
@@ -118,6 +119,7 @@ impl Hub {
             .map(|text| text.trim().to_string())
             .filter(|text| !text.is_empty());
         Hub {
+            revision: "main",
             source,
             endpoint: endpoint.trim_end_matches('/').to_string(),
             repository: variable("ACEMUSIC_MODEL_REPOSITORY")
@@ -176,8 +178,8 @@ impl Hub {
     pub fn list(&self) -> Result<Vec<RemoteFile>> {
         let url = match self.source {
             Source::HuggingFace => format!(
-                "{}/api/models/{}/tree/main?recursive=true",
-                self.endpoint, self.repository
+                "{}/api/models/{}/tree/{}?recursive=true",
+                self.endpoint, self.repository, self.revision
             ),
             Source::ModelScope => format!(
                 "{}/api/v1/models/{}/repo/files?Revision=master&Recursive=true",
@@ -208,9 +210,10 @@ impl Hub {
         };
         match self.source {
             Source::HuggingFace => format!(
-                "{}/{}/resolve/main/{}",
+                "{}/{}/resolve/{}/{}",
                 self.endpoint,
                 self.repository,
+                self.revision,
                 path.split('/').map(encoded).collect::<Vec<_>>().join("/")
             ),
             Source::ModelScope => format!(
@@ -327,7 +330,7 @@ pub fn proxy() -> Option<ureq::Proxy> {
         .clone()
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct RemoteFile {
     /// Relative to the repository and to the models folder, with forward slashes.
     pub path: String,
@@ -551,6 +554,16 @@ fn partial(target: &Path, file: &RemoteFile) -> PathBuf {
 /// Bytes of `files` that `root` does not hold yet, counting what interrupted downloads
 /// left behind as held.
 pub fn remaining(root: &Path, files: &[RemoteFile]) -> u64 {
+    estimate_bytes(root, files, false)
+}
+
+/// Setup requests a new estimate on every checkbox change. Avoid reading entire
+/// checkpoints here. Installation still hashes every file before reusing it.
+pub fn preview_bytes(root: &Path, files: &[RemoteFile]) -> u64 {
+    estimate_bytes(root, files, true)
+}
+
+fn estimate_bytes(root: &Path, files: &[RemoteFile], preview: bool) -> u64 {
     files
         .iter()
         .map(|file| {
@@ -558,7 +571,12 @@ pub fn remaining(root: &Path, files: &[RemoteFile]) -> u64 {
                 return file.size;
             };
             let length = |path: &Path| fs::metadata(path).map(|data| data.len()).ok();
-            if file.estimated_match(&target).unwrap_or(false) {
+            let present = if preview && file.size >= 16 * 1024 * 1024 {
+                fs::metadata(&target).is_ok_and(|m| m.is_file() && m.len() == file.size)
+            } else {
+                file.estimated_match(&target).unwrap_or(false)
+            };
+            if present {
                 0
             } else {
                 file.size
@@ -581,8 +599,14 @@ impl std::fmt::Display for Cancelled {
 impl std::error::Error for Cancelled {}
 
 /// Hash an LFS object directly or a small Git blob with its object header.
-fn file_digest<D: Digest>(path: &Path, cancel: &AtomicBool, mut hasher: D) -> Result<String> {
+fn file_digest<D: Digest>(
+    path: &Path,
+    cancel: &AtomicBool,
+    mut hasher: D,
+    checked: &mut dyn FnMut(u64),
+) -> Result<String> {
     let mut file = fs::File::open(path)?;
+    let mut total = 0;
     let mut buffer = vec![0u8; 1 << 20];
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -593,6 +617,10 @@ fn file_digest<D: Digest>(path: &Path, cancel: &AtomicBool, mut hasher: D) -> Re
             break;
         }
         hasher.update(&buffer[..read]);
+        total += read as u64;
+        if total % (32 << 20) == 0 {
+            checked(total);
+        }
     }
     Ok(hasher
         .finalize()
@@ -611,6 +639,15 @@ struct CheckedObject {
 
 impl RemoteFile {
     fn matches(&self, path: &Path, cancel: &AtomicBool) -> Result<bool> {
+        self.check_with_progress(path, cancel, &mut |_| {})
+    }
+
+    fn check_with_progress(
+        &self,
+        path: &Path,
+        cancel: &AtomicBool,
+        checked: &mut dyn FnMut(u64),
+    ) -> Result<bool> {
         let Ok(metadata) = fs::metadata(path) else {
             return Ok(false);
         };
@@ -621,11 +658,11 @@ impl RemoteFile {
             return Ok(true);
         };
         let actual = if self.sha256.is_some() {
-            file_digest(path, cancel, Sha256::new())?
+            file_digest(path, cancel, Sha256::new(), checked)?
         } else {
             let mut hash = sha1::Sha1::new();
             hash.update(format!("blob {}\0", self.size));
-            file_digest(path, cancel, hash)?
+            file_digest(path, cancel, hash, checked)?
         };
         Ok(actual == *expected)
     }
@@ -823,7 +860,20 @@ fn download_patiently(
     let mut needed = 0u64;
     for file in files {
         let target = local(root, file)?;
-        let changed = !file.matches(&target, cancel)?;
+        // A directory may take minutes to verify. Replace the previous
+        // component's completed progress before reading the next large file.
+        let mut checking = Progress {
+            checking: true,
+            file: file.path.clone(),
+            bytes: file.size,
+            files: 1,
+            ..Progress::default()
+        };
+        progress(&checking);
+        let changed = !file.check_with_progress(&target, cancel, &mut |bytes| {
+            checking.bytes_done = bytes;
+            progress(&checking);
+        })?;
         if changed {
             let held = fs::metadata(partial(&target, file)).map_or(0, |meta| meta.len());
             needed += file.size.saturating_sub(held);
@@ -1260,6 +1310,7 @@ Connection: close
 
     fn hub(endpoint: String) -> Hub {
         Hub {
+            revision: "main",
             source: Source::HuggingFace,
             endpoint,
             repository: "owner/name".into(),

@@ -158,7 +158,7 @@ with urllib.request.urlopen(f"{ACE}/api/sessions/{song['id']}/flac") as audio:
 
 ### `POST /api/model/initialize`
 
-`{"weight_bits": 4}`와 같이 비트 수를 지정하여 언어 모델을 4, 8 또는 16비트로 다시 로드합니다. MLX 백엔드에서 생성 중이거나 대기 중인 곡이 없을 때 사용할 수 있습니다. 응답의 상태 코드는 202이며 본문은 `/api/info`와 같습니다. `readiness`가 다시 `ready`가 될 때까지 `/api/info`를 조회합니다.
+`{"weight_bits": 4}`와 같이 비트 수를 지정하여 언어 모델을 4, 8 또는 16비트로 다시 로드합니다. MLX 백엔드에서 생성 중이거나 대기 중인 곡이 없을 때 사용할 수 있습니다. 응답의 상태 코드는 202이며 본문은 `/api/info`와 같습니다. `readiness`가 다시 `ready`가 될 때까지 `/api/info`를 조회합니다. 로드된 정밀도는 설정 파일에 `mlx_bits`로 저장되며, 다음 시작 시 `--bits`를 지정하지 않으면 같은 정밀도로 다시 로드됩니다.
 
 ### `POST /api/shutdown`
 
@@ -210,7 +210,7 @@ curl -s -X POST $ACE/api/sessions -d '{
 | `music` | 불리언 | `false`: 악보만 작성하고 오디오는 생성하지 않습니다. |
 | `score` | 텍스트 | 모델이 악보를 직접 작성하는 대신 따라야 할 ABC 악보입니다. 악보의 템포, 조성, 박자를 계획에 반영합니다. |
 | `bpm`, `keyscale`, `timesignature` | 숫자, 텍스트, 숫자 | 계획의 템포, 조성(`"B♭ major"`), 마디당 박 수를 덮어씁니다. |
-| `streaming` | 불리언 | `false`: 마지막에 오디오를 한 번에 렌더링합니다. 기본값은 `true`입니다. |
+| `streaming` | 불리언 | Flash의 기본값은 `true`입니다. ACE-Step 1.5는 `true`로 설정하면 스트리밍할 수 있습니다. YuE2와 ACE-Step 1.0은 전체 곡 생성만 지원합니다. |
 | `batch` | 정수 | 생성을 시작할 곡 수입니다. 시드는 `seed`, `seed + 1`, …로 지정됩니다. |
 | `concurrency` | 1~4 | 대기열에 있는 새 곡을 동시에 몇 곡까지 생성할지 지정합니다. 기본값은 1입니다. |
 | `workspace` | 텍스트 | 곡을 저장할 라이브러리 워크스페이스의 ID입니다. |
@@ -237,6 +237,8 @@ curl -s -X POST $ACE/api/sessions -d '{
 ## 곡 생성 상황 확인
 
 ### `GET /api/sessions/{id}/events?since=N`
+
+최신 `progress`를 받으려면 `&progress=1`을 추가하세요. 측정값이 없거나 작업이 끝나면 `null`입니다. `stage`는 `first_window`(첫 구간 음악 토큰), `music`(전체 곡 음악 토큰), `dit`(현재 확산 단계 수) 중 하나입니다. `current`를 `total`로 나누면 현재 단계의 진행률을 얻습니다. YuE2 자동 길이는 곡 길이가 정해질 때까지 `total`이 `null`입니다. 진행률은 이벤트 번호에 영향을 주지 않습니다.
 
 번호 N 이후의 이벤트를 한 번에 최대 256개까지 곡의 상태와 함께 반환합니다.
 
@@ -380,6 +382,7 @@ curl -s "$ACE/api/sessions?q=jazz&sort=newest&offset=0"
 
 | 매개변수 | 의미 |
 | --- | --- |
+| `source` | `source=1`을 추가하면 각 행에 `source`가 포함됩니다. 업로드한 오디오는 파일 이름 없이 `{"upload": true}`를 반환합니다. 생성한 곡은 `model`과 저장된 `step_lm`, `step_dit`, `step_vae` 값을 반환합니다. |
 | `q` | 검색할 텍스트 |
 | `offset` | 건너뛸 곡 수입니다. `more`가 `true`인 동안 20씩 늘립니다. |
 | `sort` | `newest`(기본값), `oldest`, `liked` |
@@ -453,11 +456,17 @@ curl -s -X POST $ACE/api/library/upload -H 'X-Filename: original.flac' --data-bi
 
 <a id="get-apisettings-and-post-apisettings"></a>
 
+### `GET /api/models/installed`
+
+현재 모델 폴더를 로컬에서 확인합니다. `flash`, `step10`, `yue2`는 사용 가능 여부를 나타냅니다. `step15`는 설치된 `[LM, DiT, VAE]` 조합을 반환합니다.
+
 ### `GET /api/settings` 및 `POST /api/settings`
 
 `GET`은 사용 중인 폴더를 `{"models": DIR, "audio": DIR}`로 반환합니다.
 
-`POST`에 `{"models": DIR, "audio": DIR}`를 보내면 폴더 설정을 저장하고 해당 폴더를 사용하도록 서비스를 재시작합니다. 응답의 상태 코드는 202이며 본문은 `{"restarting": true}`입니다. 모델 폴더에는 `lm`, `dit`, `decoder`가 있어야 합니다. 곡을 생성 중이면 요청이 거부됩니다.
+`POST`에 `{"models": DIR, "audio": DIR}`를 보내면 폴더 설정을 저장하고 해당 폴더를 사용하도록 서비스를 재시작합니다. 응답의 상태 코드는 202이며 본문은 `{"restarting": true}`입니다. 서비스가 선택한 모델에 필요한 파일을 확인합니다. 곡을 생성 중이면 요청이 거부됩니다.
+
+모델을 바꿀 때는 현재 폴더와 저장된 설정을 유지하고 `launch.model`을 `flash`, `yue2`, `ace-step-1.5`, `ace-step-1.0` 중 하나로 지정합니다. 1.5는 설치된 조합 하나를 순서대로 `step_lm`, `step_dit`, `step_vae`에 지정합니다.
 
 같은 요청에 선택 사항인 `launch` 객체를 넣어 모델 실행 방식을 저장할 수 있습니다. `{"mode": "auto"}`는 GPU에 맞춰 선택된 구성을 사용합니다. 직접 설정하려면 `{"mode": "manual", …}`에 `precision`, `staged`, `low_vram`, `split_vocab`, `decoder_half` 중 원하는 항목을 지정합니다.
 

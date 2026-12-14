@@ -37,13 +37,30 @@ class TimestepEmbedding(nn.Module):
             nn.Linear(hidden_dim, hidden_dim, bias=True),
         )
         self.frequency_embedding_size = frequency_embedding_size
+        self._freqs = None
+
+    def freqs(self, device: torch.device, max_period: int = 10000) -> torch.Tensor:
+        """Cached sinusoidal frequencies on ``device`` (same CPU-computed bits as the reference)."""
+        cached = self._freqs
+        if cached is not None and cached.device == device and max_period == 10000:
+            return cached
+        half = self.frequency_embedding_size // 2
+        computed = torch.exp(
+            -torch.log(torch.tensor(max_period)) * torch.arange(start=0, end=half, dtype=torch.float32) / half
+        ).to(device=device)
+        if max_period == 10000 and not torch.compiler.is_compiling():
+            self._freqs = computed
+        return computed
 
     @staticmethod
-    def timestep_embedding(t: torch.Tensor, dim: int, max_period: int = 10000) -> torch.Tensor:
+    def timestep_embedding(
+        t: torch.Tensor, dim: int, max_period: int = 10000, freqs: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
         half = dim // 2
-        freqs = torch.exp(
-            -torch.log(torch.tensor(max_period)) * torch.arange(start=0, end=half, dtype=torch.float32) / half
-        ).to(device=t.device)
+        if freqs is None:
+            freqs = torch.exp(
+                -torch.log(torch.tensor(max_period)) * torch.arange(start=0, end=half, dtype=torch.float32) / half
+            ).to(device=t.device)
         args = t[:, None].float() * freqs[None]
         embedding = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
         if dim % 2:
@@ -60,7 +77,7 @@ class TimestepEmbedding(nn.Module):
         # Flatten leading dims so we can run the sinusoid uniformly
         original_shape = t.shape
         t_flat = t.reshape(-1)
-        t_freq = self.timestep_embedding(t_flat, self.frequency_embedding_size)
+        t_freq = self.timestep_embedding(t_flat, self.frequency_embedding_size, freqs=self.freqs(t_flat.device))
         t_freq = t_freq.to(dtype=self.mlp[0].weight.dtype)
         t_emb = self.mlp(t_freq)
         # Restore leading dims
@@ -437,6 +454,31 @@ class FlowText2Music(nn.Module):
         depatched = F.linear(audio_out, self.proj_out.weight[:, :, 0].T, self.proj_out.bias)
         return self.flow_head(depatched)
 
+    def prepare_window(self, source, chunk_mask, music_tokens, prompt, lyric, *, vocal_override=None):
+        """Precompute the ODE-invariant projections, embeddings, RoPE and reverse index once per window."""
+        dtype = self.proj_in.weight.dtype
+        length = len(source)
+        device = source.device
+        pos = torch.arange(length, device=device)
+        # Each call starts at the training silence prefix. Time IDs mark every fifth frame.
+        table = self.embeddings.time_embed
+        marks = torch.where(pos % 5 == 0, (pos // 5 + 1).clamp_max(table.num_embeddings - 1), 0)
+        src_emb = self.src_proj(source.to(dtype))
+        mask_emb = self.embeddings.mask_embed(chunk_mask)
+        time_emb = table(marks)
+        static_tail = torch.cat([src_emb, mask_emb, time_emb], dim=-1)
+        music_h = self.embeddings.ace_music_token_proj(self.embeddings.ace_music_token_embed(music_tokens))
+
+        prompt_h = self.prompt_proj(prompt)
+        lyric_h = self.lyric_proj(lyric)
+        vocal = (self.vocal_ref_encoder.null_token if vocal_override is None else vocal_override).to(prompt_h.dtype)
+        prefix_h = torch.cat([prompt_h, lyric_h, vocal], dim=1)
+        total_len = prefix_h.shape[1] + 1 + length
+        positions = self.transformer.positions(total_len, prefix_h.dtype)
+        reverse = torch.arange(total_len - 1, -1, -1, device=device, dtype=torch.long)
+        self.t_embed.freqs(device)
+        return prefix_h, static_tail, music_h, positions, reverse
+
     def forward(
         self,
         value,
@@ -450,6 +492,7 @@ class FlowText2Music(nn.Module):
         vocal_override=None,
         prompt_lens=None,
         lyric_lens=None,
+        prepared=None,
     ):
         """Run the forward at one ODE time on one song (2D) or a batch of songs (3D)."""
         if value.ndim == 3:
@@ -465,33 +508,22 @@ class FlowText2Music(nn.Module):
                 prompt_lens=prompt_lens,
                 lyric_lens=lyric_lens,
             )
+        if prepared is None:
+            prepared = self.prepare_window(
+                source, chunk_mask, music_tokens, prompt, lyric, vocal_override=vocal_override
+            )
+        prefix_h, static_tail, music_h, positions, reverse = prepared
         dtype = self.proj_in.weight.dtype
-        length = len(value)
-        device = value.device
-        pos = torch.arange(length, device=device)
-        # Each call starts at the training silence prefix. Time IDs mark every fifth frame.
-        table = self.embeddings.time_embed
-        marks = torch.where(pos % 5 == 0, (pos // 5 + 1).clamp_max(table.num_embeddings - 1), 0)
+        length = value.shape[0]
         target_emb = self.target_proj(value.to(dtype))
-        src_emb = self.src_proj(source.to(dtype))
-        mask_emb = self.embeddings.mask_embed(chunk_mask)
-        time_emb = table(marks)
-        audio_4d_flat = torch.cat([target_emb, src_emb, mask_emb, time_emb], dim=-1)
+        audio_4d_flat = torch.cat([target_emb, static_tail], dim=-1)
         # These are the patch_size == 1 branches of the native patchifier and depatchifier.
-        audio_h = F.linear(audio_4d_flat, self.proj_in.weight[:, :, 0], self.proj_in.bias)
-        music_h = self.embeddings.ace_music_token_proj(self.embeddings.ace_music_token_embed(music_tokens))
-        audio_h = audio_h + music_h
-
-        prompt_h = self.prompt_proj(prompt)
-        lyric_h = self.lyric_proj(lyric)
-        vocal = (self.vocal_ref_encoder.null_token if vocal_override is None else vocal_override).to(prompt_h.dtype)
-        time_h = self.t_embed(time).unsqueeze(1).to(prompt_h.dtype)
-        # Direct single-sample concat avoids pack/extract `.item()` device-to-host sync stalls on every ODE step.
-        packed = torch.cat((prompt_h, lyric_h, vocal, time_h, audio_h.unsqueeze(0)), dim=1)
-        seq_len = packed.shape[1]
-        positions = self.transformer.positions(seq_len, packed.dtype)
-        reverse = torch.arange(seq_len - 1, -1, -1, device=device)
-        hidden = self.transformer(packed, positions, reverse=reverse, audio_start=seq_len - length)
-        audio_out = hidden[0, seq_len - length :]
+        audio_h = F.linear(audio_4d_flat, self.proj_in.weight[:, :, 0], self.proj_in.bias) + music_h
+        time_h = self.t_embed(time).unsqueeze(1).to(prefix_h.dtype)
+        # Single-sample packing and extraction avoid two .item() GPU-CPU sync stalls per ODE step
+        # and are bit-identical to pack_per_sample_flat_audio_optional_t / extract_audio_segments_flat.
+        packed = torch.cat([prefix_h, time_h, audio_h.unsqueeze(0)], dim=1)
+        hidden = self.transformer(packed, positions, reverse=reverse, audio_start=packed.shape[1] - length)
+        audio_out = hidden[0, -length:]
         depatched = F.linear(audio_out, self.proj_out.weight[:, :, 0].T, self.proj_out.bias)
         return self.flow_head(depatched)

@@ -107,6 +107,8 @@ acemusic retake SONG_ID --at 30 --seed 43 -o variation.flac --json
 
 ## アップロードした曲のカバー、ABC 楽譜に沿った生成
 
+ACE-Step 1.5 は `--cover SONG_OR_FILE` で原曲から 5 Hz の音楽コードを抽出するため、LM と採譜は不要です。ACE-Step 1.0 はカバーに対応していません。Flash と YuE2 では ABC 楽譜がなければ SheetSage2 を追加します。以下は Flash の例です。
+
 ```sh
 acemusic sheetsage2 --json
 acemusic upload original.flac --json

@@ -19,7 +19,7 @@ import traceback
 
 import numpy as np
 
-from ..solver import default_steps
+from ..solver import DEFAULT_SAMPLER, default_steps
 from ..host.encoding import utf8_streams
 from ..host.loading import WarmupTimer
 from ..host.logging_setup import configure, get_logger
@@ -36,7 +36,7 @@ def audio_handler(dit, decoder, *, backend, to_array, to_numpy, measure=None):
     """
 
     def denoise(request):
-        sampler = request.get("sampler", "ab3")
+        sampler = request.get("sampler", DEFAULT_SAMPLER)
         scale = request.get("cfg_scale")
         extra_keys = (
             "vocal_seed",

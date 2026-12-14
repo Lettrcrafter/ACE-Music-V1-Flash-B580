@@ -24,6 +24,7 @@ Web ページと `acemusic` コマンドは、このサービス（`acemusic ser
 | `GET /api/startup` | `models`（名前・パス・バックエンドごとの最新のローダー状態）、`models_root`、`warmup`（コンポーネントごとのワーカーの累積処理秒数と状態）、`hardware`（デバイス・プラットフォーム、各 GPU のメモリの種類と総容量・利用可能容量のバイト数。null のフィールドは情報を取得できなかった項目です。Apple の利用可能メモリは、起動時に取得した推定値です）、`readiness`、`seconds`（報告された読み込みとウォームアップの所要時間。準備完了時に確定します）。モデルの状態には `name`、`path`、`backend`、`status`（`loading`、`loaded`、`failed`）、完了時に測定した `seconds`、失敗時の `error` が含まれます。空のリストは、ローダーの測定値がまだ届いていないことを示します。 |
 | `GET /api/service/config` | 読み取り専用の起動オプション（文字列値）、解決済みのモデル・オーディオディレクトリ、実行環境で利用可能なバックエンド・デバイス・精度です。サービスを再利用する際に、明示的に指定した `service start` オプションを確認するために使用します。省略されている値は確認できません。 |
 | `POST /api/shutdown` `{}` | サービスの正常終了を要求します（202、`{"shutting_down":true}`）。新しい生成リクエストの受け付けを停止し、Ctrl-C と同じく、実行プロセスとワーカーのクリーンアップを行います。リクエストの受理は、終了の完了を意味しません。その後の設定の書き込みは拒否されるため、設定の書き込みによって終了処理が再起動に変わることはありません。 |
+| `GET /api/models/installed` | 使用中のモデルフォルダーをローカルで確認します。`flash`、`step10`、`yue2` は利用の可否を示し、`step15` はインストール済みの `[LM, DiT, VAE]` の組み合わせを返します。 |
 | `GET /api/settings` | `models`、`audio`：使用中のフォルダーです。 |
 | `POST /api/settings` `{"models": DIR, "audio": DIR, "launch": {...}}` | フォルダーを保存し、そのフォルダーを使ってサービスを再起動します（202）。`launch` は省略可能で、省略すると保存済みの起動設定を維持します。GPU に合わせて選ばれた構成を使う場合は `{"mode": "auto"}`、手動で指定する場合は `{"mode": "manual", ...}` に `precision`、`staged`、`low_vram`、`split_vocab`、`decoder_half` の任意の項目を追加します。不明なフィールドや型が正しくない値は拒否されます。`GET /api/launch` で推奨構成と実際に適用された構成を確認できます。 |
 | `GET /api/desktop` | `close_to_tray`：デスクトップウィンドウを閉じたときの動作です。 |
@@ -65,7 +66,8 @@ Web ページと `acemusic` コマンドは、このサービス（`acemusic ser
 | `seed` | 整数です。省略した場合や負の値を指定した場合は、ランダムに選びます。 |
 | `abc` | `true`：音楽を生成する前に楽譜を作成します。 |
 | `music` | `false`：楽譜のみを生成します。 |
-| `score` | 新しく楽譜を作成する代わりに使用する ABC 楽譜です（カバー）。`abc` が設定され、楽譜のテンポ、調、拍子が計画に反映されます。 |
+| `score` | Flash と YuE2 用の ABC 楽譜。Flash はテンポ、調、拍子を計画に反映します |
+| `reference_id` | ACE-Step 1.5 専用。音声のある完成済みの曲の完全な ID |
 | `bpm`, `keyscale`, `timesignature` | 計画内の値を置き換えます（`keyscale` は `B♭ major` など、`timesignature` は 1 小節あたりの拍数です）。 |
 | `streaming` | `false`：最後に一度だけオーディオをレンダリングします。 |
 | `batch` | 生成する曲数です。シードは `seed`、`seed+1`、… となります。 |
@@ -113,7 +115,7 @@ Web ページと `acemusic` コマンドは、このサービス（`acemusic ser
 
 | リクエスト | レスポンス |
 | --- | --- |
-| `GET /api/sessions?q=&offset=&workspace=&playlist=&sort=newest` | `{"sessions": [20 rows], "more"}`。各行には `id`、`title`、`caption`、`status`、`seconds`、`updated`、`seed`、`rating`、`workspace` が含まれます。 |
+| `GET /api/sessions?q=&offset=&workspace=&playlist=&sort=newest` | `{"sessions": [20 rows], "more"}`。各行には `id`、`title`、`caption`、`status`、`seconds`、`updated`、`seed`、`rating`、`workspace` が含まれます。 `source=1` を付けると各行に `source` が追加されます。アップロードした音声ではファイル名を含まない `{"upload": true}`、生成曲では `model` と記録済みの `step_lm`、`step_dit`、`step_vae` が返ります。 |
 | `POST /api/library/upload`（本文：オーディオファイル、ヘッダー：`X-Filename`、`X-Workspace`、URL エンコード） | オーディオのみの新しい曲です。タイトル、説明、歌詞はファイルのタグから取得します。 |
 | `GET /api/library` | ワークスペースとプレイリストです。 |
 | `POST /api/library` `{"action": …}` | `create_workspace` / `create_playlist` `{name}`、`rename_…` `{id, name}`、`delete_…` `{id}`、`add_song` / `remove_song` `{id, song}` |
@@ -132,4 +134,4 @@ Web ページと `acemusic` コマンドは、このサービス（`acemusic ser
 | `GET /api/cover` | SheetSage2 の情報です。`ready`、`folder`、`device`、`error` を返します。 |
 | `POST /api/cover/setup` `{"folder": DIR}` | SheetSage2 のフォルダー（`SheetSage2/`、`MERT-v2-FullSong/`、`.venv/`）を確認し、正常に動作する場合に保存します。 |
 
-カバーを生成するには、別の曲の楽譜を `score`、その曲の長さを `duration` に指定して `POST /api/sessions` を送信します。
+まず `GET /api/info` を確認します。`POST /api/sessions` で ACE-Step 1.5 は `reference_id` を使い、`score` と `abc` を省略します。長さは録音から取得します。Flash と YuE2 は `score` と `duration` を使います。YuE2 は最大 360 秒の整数です。ACE-Step 1.0 はカバーに対応していません。

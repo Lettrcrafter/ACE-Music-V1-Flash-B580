@@ -23,7 +23,8 @@ The service that holds the models answers HTTP on this computer. The page, the d
 | | |
 | --- | --- |
 | Address | `http://127.0.0.1:23765`. When another program holds that port the service takes the next free one up to 23784; `acemusic ps` prints the address in use. |
-| Reach | The service listens on this computer only. There is no login and no key. To use it from another machine, forward the port yourself, for example with an SSH tunnel. |
+| Reach | The service listens on this computer only. There is no login and no key. To use it from another machine, forward the port yourself, for example with an SSH tunnel. The page streams audio through an AudioWorklet, which browsers offer only on `https` or `localhost` pages: an SSH tunnel opened on `localhost` keeps live playback, while plain `http` on another address plays only from a buffer. |
+| Host and Origin | To keep web pages in your browser away from the API, the service answers only requests whose `Host` is `localhost`, `127.0.0.1` or `[::1]` (any port), and refuses a `POST` whose `Origin` is a different site. Command line tools such as `curl` and an SSH tunnel (`ssh -L`) need nothing extra. A reverse proxy must send a loopback `Host`, or list its own names in `ACEMUSIC_ALLOWED_HOSTS` (comma-separated) when the service starts. |
 | Methods | `GET` reads, `POST` changes. No other method is used. |
 | Bodies | Requests and replies are JSON in UTF-8, except audio, images and uploads. A `POST` with no fields takes `{}` or an empty body. A JSON request is limited to 64 kB. |
 | Start | The API does not start the service. Start it with `acemusic service start` or by opening the desktop app. |
@@ -152,7 +153,7 @@ Starts loading the models when `readiness` is `cold`. Replies `{"accepted": true
 
 ### `POST /api/model/initialize`
 
-`{"weight_bits": 4}` reloads the language model at 4, 8 or 16 bits. It works on the MLX backend, when no song is running or queued. The reply has status 202 and the body of `/api/info`; read `/api/info` until `readiness` is `ready` again.
+`{"weight_bits": 4}` reloads the language model at 4, 8 or 16 bits. It works on the MLX backend, when no song is running or queued. The reply has status 202 and the body of `/api/info`; read `/api/info` until `readiness` is `ready` again. The precision that loads is saved as `mlx_bits` in the settings file, and the next start loads it again unless `--bits` is given.
 
 ### `POST /api/shutdown`
 
@@ -195,14 +196,15 @@ curl -s -X POST $ACE/api/sessions -d '{
 | --- | --- | --- |
 | `caption` | text | What the song should sound like: style, instruments, mood, voice, tempo |
 | `lyrics` | text | Lyrics with section tags such as `[Verse]`; empty for an instrumental |
-| `duration` | seconds | Target length, at least 0.08. Values above 600 count as 600. Without it the model decides. |
+| `duration` | seconds | Omit for automatic length. ACE-Step and YuE2 also accept `-1`. Flash accepts 0.08–600 seconds, YuE2 accepts 1–360 whole seconds, ACE-Step 1.5 accepts 10–600 and 1.0 accepts 10–240. |
+| `yue2_cot` | text | Native YuE2 only. `full` plans melody and chords, `melody` plans just the melody, and `off` skips ABC. Defaults to `full` for new songs and `melody` with a supplied score. A score requires `full` or `melody`. |
 | `max_duration` | seconds | Upper limit; a smaller `max_duration` also limits `duration` |
 | `seed` | integer | Sampling seed. Missing or negative: the service draws one and reports it in `options.seed`. |
 | `abc` | boolean | `true`: write a score before the music |
 | `music` | boolean | `false`: write the score only, no audio |
 | `score` | text | An ABC score to follow instead of writing one. Its tempo, key and metre go into the plan. |
 | `bpm`, `keyscale`, `timesignature` | number, text, number | Replace the plan's tempo, key (`"B♭ major"`) and beats per bar |
-| `streaming` | boolean | `false`: render the audio once at the end. Default `true`. |
+| `streaming` | boolean | Flash defaults to `true`. For ACE-Step 1.5, set `true` to stream. YuE2 and ACE-Step 1.0 always render the whole song. |
 | `batch` | integer | Number of songs to start, with seeds `seed`, `seed + 1`, … |
 | `concurrency` | 1 to 4 | How many queued new songs may be generated together. Default 1. |
 | `workspace` | text | ID of the library workspace the song goes to |
@@ -227,6 +229,8 @@ The same object without `batch`: `id`, `status`, `options` and `song` (`title`, 
 ## Follow a song
 
 ### `GET /api/sessions/{id}/events?since=N`
+
+Add `&progress=1` to read the latest `progress` alongside the events. It is `null` between stages and after completion. The `stage` is `first_window` (streaming music tokens), `music` (full-song tokens) or `dit` (steps in the current pass). Divide `current` by `total` for the stage fraction. Automatic YuE2 songs have no known full length until the model stops, so `total` can be `null`. The snapshot does not advance the event cursor.
 
 Returns the events after number N, at most 256 at a time, and the song's status.
 
@@ -358,6 +362,7 @@ curl -s "$ACE/api/sessions?q=jazz&sort=newest&offset=0"
 
 | Parameter | Meaning |
 | --- | --- |
+| `source` | Add `source=1` to include a `source` object in each row. Uploads return `{"upload": true}` without the filename. Generated songs return `model` and any recorded `step_lm`, `step_dit` and `step_vae` values. |
 | `q` | Search text |
 | `offset` | Number of songs to skip; add 20 while `more` is `true` |
 | `sort` | `newest` (default), `oldest`, `liked` |
@@ -421,11 +426,17 @@ The 200 built-in examples: `id`, `language`, `family`, `style`, `caption`, `lyri
 
 ## Settings
 
+### `GET /api/models/installed`
+
+Checks the active models directory locally. Returns availability flags for `flash`, `step10`, and `yue2`. Each `step15` entry is an installed `[LM, DiT, VAE]` combination.
+
 ### `GET /api/settings` and `POST /api/settings`
 
 `GET` returns the folders in use: `{"models": DIR, "audio": DIR}`.
 
-`POST` with `{"models": DIR, "audio": DIR}` saves the folders and restarts the service on them; the reply is status 202 with `{"restarting": true}`. The models folder must hold `lm`, `dit` and `decoder`. It is refused while a song is being generated.
+`POST` with `{"models": DIR, "audio": DIR}` saves the folders and restarts the service on them; the reply is status 202 with `{"restarting": true}`. The service checks the files required by the selected model. It is refused while a song is being generated.
+
+To switch models, keep the current folders and saved tuning. Set `launch.model` to `flash`, `yue2`, `ace-step-1.5` or `ace-step-1.0`. For 1.5 copy one installed combination into `step_lm`, `step_dit` and `step_vae` in that order.
 
 An optional `launch` object in the same request saves how the models run: `{"mode": "auto"}` for the configuration chosen for the GPU, or `{"mode": "manual", …}` with any of `precision`, `staged`, `low_vram`, `split_vocab`, `decoder_half`.
 
@@ -474,6 +485,7 @@ An error reply is JSON with one field, and `install` in the SheetSage2 case:
 | Status | When |
 | --- | --- |
 | 400 | The request is wrong, or the song named in a `POST` does not exist |
+| 403 | The `Host` is not a loopback name, or a `POST` came from another site's page (see [Basics](#basics)) |
 | 404 | The song named in a `GET` does not exist (`{"error": "unknown session or range"}`), or the path is not part of the API (an HTML page) |
 | 409 | SheetSage2 is needed and not installed |
 | 502 | A model process failed while handling the request |

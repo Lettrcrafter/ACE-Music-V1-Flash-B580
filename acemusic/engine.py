@@ -25,7 +25,7 @@ import numpy as np
 from .backend import add_model_arguments, worker_commands
 from .host.encoding import child_environment, utf8_streams
 from .host.logging_setup import configure, get_logger
-from .options import SAMPLING_DEFAULTS, validate_options
+from .options import SAMPLING_DEFAULTS, resolve_seed, validate_options
 from .pipeline import Pipeline
 from .process import NO_WINDOW
 from .session import Session
@@ -52,6 +52,7 @@ class Computation(Session):
         self.branch_spec = None
         self.finished = False
         self.checkpoint = self.directory / f"compute-{attempt}.npz"
+        self.cover_latent = None
 
     def fact(self, kind, **fields):
         with self.lock:
@@ -95,8 +96,14 @@ class Computation(Session):
                 retake=self.timeline.retake,
                 first_pcm=self.first_pcm,
             )
+            # A paused cover must resume with the exact same source draw,
+            # even if the recording has since been removed from the library.
+            extra = {}
+            if self.cover_latent is not None and self.status != "complete":
+                extra["cover_latent"] = self.cover_latent
             np.savez(
                 temporary,
+                **extra,
                 metadata=json.dumps(metadata, ensure_ascii=False),
                 latent=self.timeline.latent,
                 pending=self.timeline.pending,
@@ -134,19 +141,23 @@ class Computation(Session):
             return
         with np.load(self.directory / filename, allow_pickle=False) as saved:
             metadata = json.loads(saved["metadata"].item())
+            requires_latent = not self.options.get("upload") and self.options.get("model") not in ("ace-step-1.5", "yue2", "ace-step-1.0")
             self.state = metadata["state"]
+            if "cover_latent" in saved:
+                self.cover_latent = saved["cover_latent"]
             self.timeline.latent = saved["latent"]
+            self.timeline.validate_latent()
             self.timeline.pending = saved["pending"]
             if "first_packet_latent" in saved:
                 self.timeline.first_packet_latent = saved["first_packet_latent"]
-            elif metadata["committed"] and not len(self.timeline.latent) and not self.options.get("upload"):
+            elif metadata["committed"] and not len(self.timeline.latent) and requires_latent:
                 self.timeline.first_packet_latent = np.load(self.directory / "window.npy", allow_pickle=False)
             self.timeline.committed = metadata["committed"]
             self.timeline.retake = metadata.get("retake", False)
-            if metadata["committed"] and not len(self.timeline.latent) and not self.options.get("upload"):
+            if metadata["committed"] and not len(self.timeline.latent) and requires_latent:
                 prefix = self.timeline.first_packet_latent
                 frames = metadata["committed"] // SAMPLES_PER_FRAME
-                if prefix.ndim != 2 or prefix.shape[1] != 128 or len(prefix) < frames:
+                if prefix.ndim != 2 or prefix.shape[1] != self.timeline.latent_dim or len(prefix) < frames:
                     raise ValueError("stored first-packet latent does not cover the published audio")
                 self.timeline.first_packet_latent = prefix[:frames].copy()
         expected = self.timeline.committed * 8
@@ -167,6 +178,11 @@ class Computation(Session):
 class Executor:
     def __init__(self, args, publish):
         self.args, self.publish = args, publish
+        self.step_dit = getattr(args, "step_dit", None)
+        self.step_vae = getattr(args, "step_vae", "official")
+        self.yue2 = getattr(args, "yue2", False)
+        self.step10 = getattr(args, "step10", False)
+        self.whole_song = bool(self.step_dit or self.yue2 or self.step10)
         # worker_commands resolves defaults in-place. Preserve the explicit launch options
         # when probing another backend, whose default drafter and device may differ.
         self.launch_args = copy(args)
@@ -212,6 +228,46 @@ class Executor:
         Thread(target=self.report_hardware, daemon=True).start()
         log.info("loading the models for the service")
         try:
+            if self.whole_song:
+                mlx = getattr(self.args, "backend", None) == "mlx"
+                from .backend.whole_song import MetalOwner
+
+                params = (self.args,)
+                if self.step10:
+                    from .backend.step10.pipeline import MODEL
+
+                    if mlx:
+                        from .backend.step10.mlx import Pipeline as adapter
+                    else:
+                        from .backend.step10.pipeline import Step10Pipeline as adapter
+                elif self.yue2:
+                    from .backend.yue2.native import MODEL
+
+                    if mlx:
+                        from .backend.yue2.mlx import Pipeline as adapter
+                    else:
+                        from .backend.yue2.native import NativePipeline as adapter
+                else:
+                    from .backend.step15.pipeline import MODEL, StepPipeline as adapter
+
+                    params = (self.args, self.report_load)
+                    self.info.update(step_lm=self.args.step_lm, step_dit=self.step_dit, step_vae=self.step_vae)
+                self.pipeline = MetalOwner(adapter, *params) if mlx else adapter(*params)
+                if mlx and not self.step10:
+                    bits = self.args.bits or 4
+                    self.info["lm_precision"] = "BF16" if bits == 16 else f"{bits}-bit"
+                self.info.update(
+                    readiness="ready",
+                    model=MODEL,
+                    lm_backend=None if self.step10 else self.pipeline.backend,
+                    audio_backend="mlx" if mlx else "pytorch",
+                    audio_device=self.pipeline.device,
+                    # The web client uses mode="live" for a connected service.
+                    streaming=bool(self.step_dit),
+                    staged=self.pipeline.staged,
+                    dit_window_frames=None,
+                )
+                return
             commands = (
                 json.loads(self.args.commands.read_text(encoding="utf-8"))
                 if self.args.commands
@@ -316,6 +372,8 @@ class Executor:
         return {**self.info, "warmup_seconds": round(end - self.warmup_started, 1)}
 
     def refresh_info(self):
+        if self.whole_song:
+            return
         lm = self.pipeline.workers.get("lm")
         audio = self.pipeline.workers.get("dit")
         ready = (lm.ready if lm else None) or {}
@@ -340,6 +398,20 @@ class Executor:
             self.info.update(dit_patch_size=dit["patch_size"])
 
     def normalize(self, values):
+        if "reference_id" in values and not self.step_dit:
+            raise ValueError("Direct source audio requires ACE-Step 1.5. Use a score for Flash or YuE2")
+        if self.step10:
+            from .backend.step10.pipeline import normalize
+
+            return normalize(values)
+        if self.yue2:
+            from .backend.yue2.native import normalize
+
+            return normalize(values)
+        if self.step_dit:
+            from .backend.step15.pipeline import normalize
+
+            return normalize(values, self.args.step_lm, self.step_dit, self.root, vae=self.step_vae)
         normalized = validate_options({**values, "fixed_window": self.args.fixed_window})
         # Custom workers can supply the depth they actually loaded in the ready message.
         depth = self.info.get("loop_depth")
@@ -408,11 +480,13 @@ class Executor:
         if op == "normalize":
             return self.normalize(data)
         if op == "normalize_next":
-            normalized = self.normalize(data["input"])
-            # Later batch items with the first item's seed get seed + index (Python integers, unbounded).
-            if normalized["options"]["seed"] == data["first_seed"]:
-                normalized["options"]["seed"] += data["index"]
-            return normalized
+            # Keep the original collision rule for random draws. Apply it
+            # before model-specific seed validation and duration selection.
+            values = data["input"]
+            seed = resolve_seed(values.get("seed"))
+            if seed == data["first_seed"]:
+                seed += data["index"]
+            return self.normalize(dict(values, seed=seed))
         if op == "start":
             return self.start_assignment(data)
         if op == "cancel":
@@ -432,6 +506,8 @@ class Executor:
             except FileNotFoundError:
                 return {"missing": True}
             return {"missing": False}
+        if self.whole_song and op in ("initialize", "retake", "profile", "profile_options", "profile_validate"):
+            raise ValueError("This operation requires Flash")
         if op == "retake":
             return self.retake(data)
         if op == "initialize":
@@ -749,6 +825,12 @@ class Executor:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     add_model_arguments(parser)
+    model = parser.add_mutually_exclusive_group()
+    model.add_argument("--step10", action="store_true")
+    model.add_argument("--yue2", action="store_true")
+    parser.add_argument("--step-lm", choices=("4B", "0.6B"), default="4B")
+    parser.add_argument("--step-vae", choices=("official", "scragvae"), default="official")
+    model.add_argument("--step-dit", choices=("turbo", "sft", "xl-turbo", "xl-sft"))
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--commands", type=Path)
     parser.add_argument("--fixed-window", action="store_true")

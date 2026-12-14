@@ -15,6 +15,7 @@
 **ACE Music v1 Flash** 是 ACE Music v1 专为本地推理训练的版本；ACE Music v1 在 [AA](https://artificialanalysis.ai/music/leaderboard/vocals) 榜单上排名第一。Flash 推理速度快，在我们通过 [WSB](https://huggingface.co/datasets/m-a-p/WildSongBench) 和 [ASB](docs/RESULTS.md#ace-song-bench-asb) 对比的开放权重模型中，歌曲质量和提示词遵循度得分均为最高。它以 [Qwen3.5 2B](https://huggingface.co/Qwen/Qwen3.5-2B-Base) 为基础，将其改造成[**循环 Transformer**](https://arxiv.org/abs/2610.23036)，能在你自己的电脑上以快于播放的速度流式生成整首歌曲。开源、免费、本地优先。如果你不想安装，也可以在 [acemusic.ai](https://acemusic.ai/acemusic-v1-flash/) 在线体验。
 
 <p align="center">
+  <a href="#models"><b>模型</b></a> ·
   <a href="#install"><b>安装</b></a> ·
   <a href="#evaluation"><b>评估</b></a> ·
   <a href="#architecture"><b>架构</b></a> ·
@@ -27,8 +28,23 @@
 </p>
 
 <p align="center">
-  <img src="../../images/app-page.gif" alt="在本地运行的 acemusic 页面：左侧是创作区，中间是曲库，右侧是当前歌曲，底部播放器正在播放歌曲" width="100%">
+  <img src="../../images/app-page.gif" alt="在创作区切换已安装的模型，在设置里配置 ACE-Step 1.5，在曲库中查看每首歌的来源。" width="100%">
 </p>
+
+<a id="models"></a>
+
+### 选择生成模型
+
+| 模型 | 适合的场景 |
+| --- | --- |
+| **Flash** | 默认首选。风格均衡，适合细致的指令和实验性音乐，可边生成边听。 |
+| **YuE2** | 推荐中文流行。可选旋律与和弦、仅旋律或不使用 ABC 乐谱。 |
+| **ACE-Step 1.5** | 适合翻唱和重新编曲。默认采用 4B 语言模型和 XL SFT，也可选步数更少的 Turbo。 |
+| **ACE-Step 1.0** | 直接根据风格标签和歌词生成，无需音乐语言模型。 |
+
+首次设置时可多选模型，以后也能从「设置」补装模型或 SheetSage2。点击「创作」旁的模型名，选择配置并确认重启服务，描述、歌词和种子都会保留。命令行指定的模型无法在页面切换。
+
+### Flash 的主要功能
 
 - 🎤 **一条提示词，生成一整首歌。** 根据描述和可选的歌词，生成最长 10 分钟的 48 kHz 立体声歌曲，支持 30 种语言演唱，也可以生成纯音乐。
 - ⚡ **边生成边听。** RTX 5090 上 4.4 秒、M5 Max 上 10.7 秒就能听到首段音频；一首 3 分 40 秒的歌只需 55 秒就能生成完毕。
@@ -68,6 +84,10 @@ acemusic run "your description of the song" --lyrics-file lyrics.txt -o song.fla
 首次运行会启动后台服务。打开 http://127.0.0.1:23765 进入网页：歌曲生成到哪里就能播放到哪里，还能查看乐谱并保留所有版本。
 
 📖 **[安装指南](docs/INSTALL.md)**：各类电脑的配置要求（约 13 GB 磁盘空间，最低 8 GB 显存）、所有后端与精度选项，以及从源码安装的方法。
+
+在「提示词」中可以按来源、语言和风格筛选示例。点击「使用」只会填入描述和歌词。底部播放栏的音量按钮控制试听音量，不影响导出的音频。
+
+Apple 芯片的 Mac 可以用 MLX 直接加载这四个系列的原版权重。流式生成、设备适配和命令行用法见[模型安装指南](docs/INSTALL.md#模型)。
 
 <a id="evaluation"></a>
 
@@ -165,7 +185,7 @@ npx skills add ACE-Music/ACE-Music-V1-Flash
 | [命令行](docs/CLI.md)与[命令参考](skills/acemusic/references/cli.md) | 按任务介绍所有命令，并列出全部选项 |
 | [应用指南](docs/APP.md)与[桌面客户端](docs/desktop.md) | 网页和桌面应用：生成、编辑和翻唱歌曲，以及曲库和设置 |
 | [HTTP API](docs/API.md) | 服务接受的所有请求及示例 |
-| [翻唱](docs/COVER.md) | 根据转出的乐谱翻唱歌曲 |
+| [翻唱](docs/COVER.md) | 跟随原曲音频或 ABC 乐谱翻唱 |
 | [提示词写法](docs/PROMPTING.md) | 描述和歌词怎么写，以及可以直接指定、优先于文字的参数 |
 | [工作原理](docs/HOW_IT_WORKS.md) | 三个模型、循环 Transformer、流式生成 |
 | [评测结果](docs/RESULTS.md)与[结果复现](docs/REPRODUCE.md) | 全部质量与速度表格、YuE2 论文中的数据行、提示词、随机种子和评分工具 |
@@ -196,3 +216,13 @@ npx skills add ACE-Music/ACE-Music-V1-Flash
 ```
 
 Flash 基于循环 Transformer、Qwen3.5、DSpark、YuE2、εar-VAE2、SheetSage2、ACE-Step 1.5 等工作构建，详见[致谢与第三方代码](docs/ACKNOWLEDGEMENTS.md)。
+
+## Star 趋势
+
+<a href="https://www.star-history.com/?repos=ace-music%2Face-music-v1-flash&type=date&legend=top-left">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=ace-music/ace-music-v1-flash&type=date&theme=dark&legend=top-left" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=ace-music/ace-music-v1-flash&type=date&legend=top-left" />
+   <img alt="Star 趋势" src="https://api.star-history.com/chart?repos=ace-music/ace-music-v1-flash&type=date&legend=top-left" />
+ </picture>
+</a>

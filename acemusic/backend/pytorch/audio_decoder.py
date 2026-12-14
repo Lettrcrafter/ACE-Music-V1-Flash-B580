@@ -158,11 +158,10 @@ class AceMusicFlashAudioDecoder:
         _load_folded(self.model, assets / "weights.safetensors")
         self.window = torch.hann_window(config.get("fft_size", 4096)).to(self.device)
         self.model.requires_grad_(False).eval()
-        # The network runs in float16 on CUDA (and Moore Threads' MUSA) by default: about
-        # 2.5 times faster with half the weights and activations, 54 dB from the float32
-        # output on a test window. ACEMUSIC_DECODER_HALF=0 keeps it in float32. The
-        # inverse STFT stays float32.
-        self.half = is_gpu_type(self.device.type) and os.environ.get("ACEMUSIC_DECODER_HALF", "1") == "1"
+        # The network runs in float16 on CUDA (and Moore Threads' MUSA) and on Intel GPUs by
+        # default. ACEMUSIC_DECODER_HALF=0 keeps it in float32. The inverse STFT stays float32.
+        gpu = is_gpu_type(self.device.type) or self.device.type == "xpu"
+        self.half = gpu and os.environ.get("ACEMUSIC_DECODER_HALF", "1") == "1"
         self.channels_last = os.environ.get("ACEMUSIC_DECODER_NHWC", "0") == "1"
         # Convert before the upload: converting on the GPU holds the float32 weights there
         # too, which put an 8 GB card over the low-VRAM cap of 3.5 GiB while it loaded.
@@ -243,7 +242,7 @@ class AceMusicFlashAudioDecoder:
         spectrum = torch.complex(stereo[:, 0], stereo[:, 1]).transpose(1, 2)
         spectrum = F.pad(spectrum, (0, 0, 0, 1))  # the head omits the Nyquist bin
         waveforms = istft_center_true(spectrum, 4096, 480, 4096, self.window, len(latent) * self.samples_per_latent)
-        return waveforms.T
+        return waveforms.transpose(0, 1).contiguous()
 
     def iter_pcm(self, latent, *, start_sample=0):
         """Yield stable consecutive [samples, 2] tensors starting at a window-local offset."""

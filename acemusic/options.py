@@ -6,7 +6,7 @@ import re
 import secrets
 
 from .lm.contract import MAX_DURATION_SECONDS
-from .solver import default_steps
+from .solver import DEFAULT_SAMPLER, default_steps
 
 
 # Default language-model sampling per stage. The window
@@ -71,6 +71,11 @@ def score_metas(abc: str) -> dict:
     return metas
 
 
+def resolve_seed(seed):
+    """Draw a missing or negative seed once so the saved inputs are reproducible."""
+    return secrets.randbits(32) if seed is None or seed == "" or int(seed) < 0 else int(seed)
+
+
 def validate_options(values: dict) -> dict:
     """Validate request controls before starting any model."""
     out = {
@@ -99,19 +104,15 @@ def validate_options(values: dict) -> dict:
         raise ValueError("bpm must be finite and between 0.08 and 300")
     for name in ("keyscale", "timesignature", "language"):
         out[name] = str(values.get(name) or "").strip() or None
-    seed = values.get("seed")
-    # No seed, or a negative one (the page's default is -1), draws one here. The drawn value
-    # is stored with the session, so the song can be reproduced from its saved inputs.
-    out["seed"] = secrets.randbits(32) if seed is None or seed == "" or int(seed) < 0 else int(seed)
+    out["seed"] = resolve_seed(values.get("seed"))
     raw_redo = values.get("redo")
     redo_def = int(os.environ.get("ACEMUSIC_REDO", "16") or "16")
     out["redo"] = redo_def if raw_redo in (None, "") else int(raw_redo)
     if out["redo"] not in (12, 16, 32):
         raise ValueError("redo must be 12, 16 or 32")
-    out["sampler"] = values.get("sampler", "ab3")
-    if out["sampler"] not in ("euler", "euler50", "euler16", "ab3"):
+    out["sampler"] = values.get("sampler", DEFAULT_SAMPLER)
+    if out["sampler"] not in ("euler", "euler50", "euler16", "ab3", "midpoint"):
         raise ValueError("unknown sampler")
-    # AB3 with 15 steps is 16 DiT forward passes, the evaluated recipe.
     raw_steps = float(values.get("steps") or default_steps(out["sampler"]))
     if not 1 <= raw_steps <= 100 or not raw_steps.is_integer():
         raise ValueError("DiT steps must be an integer from 1 to 100")

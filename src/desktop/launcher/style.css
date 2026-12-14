@@ -148,3 +148,39 @@ pre { margin:14px 0 0; height:220px; overflow:auto; background:var(--panel); bor
 }
 
 [dir="rtl"] pre { direction:ltr; text-align:left }
+
+#components legend { margin-bottom:10px }
+#download-message { overflow-wrap:anywhere }
+#components .pills { align-items:center; flex-wrap:wrap; margin:8px 0 10px }
+#components .pills > span { min-width:3em; font-size:13px }
+#step-options .pills > span { min-width:9em }
+#components .model-picker {
+  grid-template-columns:repeat(5, minmax(0,1fr));
+  margin:5px 0 6px;
+}
+#components .model-face img { width:46px; height:46px }
+#components .model-face { min-height:98px }
+#sheet-info { color:var(--dim); margin-block:8px 2px }
+#third-party { margin-bottom:12px }
+#components .model-guide { margin-bottom: 16px }
+#step-options { border-top: 1px solid var(--line); padding-top: 6px }
+
+/* A compact row of outbound links, separate from the model toggles. */
+.weight-licenses {
+  display:flex;
+  flex-wrap:wrap;
+  align-items:baseline;
+  gap:0 12px;
+  margin-bottom:10px;
+  color:var(--dim);
+  font-size:12px;
+}
+.weight-licenses a {
+  color:#b8b8bf;
+  line-height:2;
+  white-space:nowrap;
+  text-decoration:none;
+  text-underline-offset:3px;
+}
+.weight-licenses a::after { content:"↗"; margin-inline-start:3px; color:var(--dim) }
+.weight-licenses a:is(:hover,:focus-visible) { color:var(--text); text-decoration:underline }

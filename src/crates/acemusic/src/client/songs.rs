@@ -68,17 +68,31 @@ impl Client<'_> {
             request["score"] = json!(normalize_newlines(text));
         }
         if let Some(reference) = self.option("cover") {
+            let info = self.get("/api/info")?;
+            let model = info["model"].as_str().unwrap_or("flash");
+            if model == "ace-step-1.0" {
+                bail!("ACE-Step 1.0 does not support covers");
+            }
             let source = if Path::new(reference).is_file() {
                 id(&self.service.upload(reference)?)?.to_string()
             } else {
                 self.song_id(reference)?
             };
-            let score = self.song_score(&source)?;
-            request["score"] = score["abc"].clone();
-            if request.get("duration").is_none() {
-                request["duration"] = json!(
-                    (score["seconds"].as_f64().unwrap_or(0.0) * 100.0).round_ties_even() / 100.0
-                );
+            if model == "ace-step-1.5" {
+                // 1.5 derives its own 5 Hz codes from the recording. It needs
+                // neither SheetSage2 nor the source song's existing ABC.
+                request["reference_id"] = json!(source);
+            } else {
+                let score = self.song_score(&source)?;
+                request["score"] = score["abc"].clone();
+                if request.get("duration").is_none() {
+                    let seconds = score["seconds"].as_f64().unwrap_or(0.0);
+                    request["duration"] = if model == "yue2" {
+                        json!(seconds.ceil().clamp(1.0, 360.0))
+                    } else {
+                        json!((seconds * 100.0).round_ties_even() / 100.0)
+                    };
+                }
             }
             if string(&request["lyrics"]).is_empty() {
                 request["lyrics"] =

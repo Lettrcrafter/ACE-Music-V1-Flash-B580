@@ -9,6 +9,7 @@ from ...host.accelerator import (
     default_gpu_device,
     enable_gpu_compatibility,
     ensure_xpu_triton_env,
+    gpu_api,
     gpu_device_name,
     gpu_empty_cache,
     gpu_set_memory_fraction,
@@ -88,7 +89,9 @@ def take_turns(dit, decoder, device):
             decoder_weights.enter()
             try:
                 for piece in decoder.iter_pcm(latent, start_sample=start_sample):
-                    yield piece.float().cpu()
+                    piece = piece.float().cpu()
+                    gpu_empty_cache(device)
+                    yield piece
             finally:
                 gpu_empty_cache(device)
 
@@ -100,6 +103,98 @@ def take_turns(dit, decoder, device):
     return Dit, Decoder
 
 
+_index_override = None
+
+
+def index_on_cpu():
+    """Work around an Intel iGPU driver bug: run advanced indexing on the CPU.
+
+    On an Arc integrated GPU (seen with PyTorch 2.15 XPU and driver 32.0.101.6556),
+    ``tensor[index]``, ``tensor[mask]`` and ``tensor[mask] = values`` (aten::index,
+    aten::_index_put_impl_) trip a device assertion even for valid indices: the driver prints
+    AssertHandler::printMessage, then either the queue fails with UR_RESULT_ERROR_OUT_OF_RESOURCES
+    or the process crashes in ze_intel_gpu64.dll. index_select, gather, take, embedding lookups
+    and assigning a scalar through an index work. On an integrated GPU the round trip is a copy
+    within the same RAM. ACEMUSIC_XPU_INDEX_ON_CPU=0 turns this off.
+    """
+    global _index_override
+    if _index_override is not None:
+        return
+    import torch
+
+    def on_cpu(indices):
+        return [None if index is None else index.cpu() for index in indices]
+
+    def index(self, indices):
+        return torch.ops.aten.index.Tensor(self.cpu(), on_cpu(indices)).to(self.device)
+
+    def index_put_impl(self, indices, values, accumulate=False, unsafe=False):
+        result = torch.ops.aten.index_put.default(self.cpu(), on_cpu(indices), values.cpu(), accumulate)
+        return self.copy_(result)
+
+    library = torch.library.Library("aten", "IMPL")
+    library.impl("index.Tensor", index, "XPU")
+    library.impl("_index_put_impl_", index_put_impl, "XPU")
+    _index_override = library  # the overrides last as long as this object
+
+
+def return_cache(dit, decoder, device):
+    """Integrated GPU: return the allocator's cached blocks after every DiT window and decode.
+
+    PyTorch keeps freed device memory for reuse. On an integrated GPU that memory is system
+    RAM the rest of the computer cannot use while PyTorch holds it, so the cache is emptied
+    once each step is done, and the step's memory use is logged. Every other attribute
+    passes through to the models unchanged.
+    """
+    import torch
+
+    accelerator = gpu_api(device.type)
+    gib = 2**30
+
+    def release(step):
+        log.info(
+            "{} done on {}: {:.2f} GiB in use, peak {:.2f} GiB, {:.2f} GiB held by the allocator, returned",
+            step,
+            device,
+            accelerator.memory_allocated(device) / gib,
+            accelerator.max_memory_allocated(device) / gib,
+            accelerator.memory_reserved(device) / gib,
+        )
+        accelerator.empty_cache()
+
+    class Dit:
+        def __getattr__(self, name):
+            return getattr(dit, name)
+
+        def generate(self, *args, **kwargs):
+            result = dit.generate(*args, **kwargs)
+            release("DiT window")
+            return result
+
+    class Decoder:
+        def __getattr__(self, name):
+            return getattr(decoder, name)
+
+        def iter_pcm(self, latent, *, start_sample=0):
+            # Not after each chunk: the next chunk needs the same memory again. Returning it
+            # in between cost 0.5 to 1.2 s per chunk and did not lower the song's peak in
+            # system RAM.
+            yield from decoder.iter_pcm(latent, start_sample=start_sample)
+            release("decode")
+
+        def decode(self, latent, *, start_sample=0):
+            pieces = list(self.iter_pcm(latent, start_sample=start_sample))
+            return torch.cat(pieces) if pieces else decoder.window.new_empty((0, 2))
+
+    return Dit(), Decoder()
+
+
+def _configure_allocator():
+    """Opt-in expandable CUDA allocator segments for the audio worker (prevents FP32 decoder slab fragmentation)."""
+    if os.environ.get("ACEMUSIC_AUDIO_EXPANDABLE_SEGMENTS") == "1" and not os.environ.get("PYTORCH_ALLOC_CONF"):
+        os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True"
+
+
 def serve(args):
     """Load both models once. Keep model diagnostics off the JSON reply stream."""
     output = sys.stdout
@@ -107,18 +202,30 @@ def serve(args):
     # Loader events and replies are read as UTF-8 whatever the machine's code page is.
     utf8_streams(output, sys.stderr)
     configure("audio/pytorch")
+    _configure_allocator()
     import torch
 
     from .audio_decoder import AceMusicFlashAudioDecoder
-    from .dit import AceMusicFlashDiT
+    from .dit import AceMusicFlashDiT, shared_memory
 
     device = select_device(args.device)
+    gpu = is_gpu_type(device.type) or device.type == "xpu"
     log.info(
         "PyTorch audio worker on {}{}",
         device,
-        f" ({gpu_device_name(device)})" if is_gpu_type(device.type) else "",
+        f" ({gpu_device_name(device)})" if gpu else "",
     )
-    low_vram = is_gpu_type(device.type) and os.environ.get("ACEMUSIC_LOW_VRAM") == "1"
+    shared = shared_memory(device)
+    if device.type == "xpu" and shared and os.environ.get("ACEMUSIC_XPU_INDEX_ON_CPU", "1") != "0":
+        index_on_cpu()
+        log.info("tensor[index] lookups run on the CPU to work around an Intel iGPU driver bug")
+    low_vram = gpu and os.environ.get("ACEMUSIC_LOW_VRAM") == "1" and not shared
+    if shared:
+        log.info(
+            "integrated GPU: its memory is system RAM, so the weights stay on {} with no host copy, "
+            "the text encoders wait in their file mapping, and freed memory is returned after each step",
+            device,
+        )
     if low_vram:
         log.info("low-VRAM mode: the DiT and decoder take turns on {}", device)
         # One decoder chunk needs about 1.2 GiB of activations in float16, but the caching
@@ -128,7 +235,7 @@ def serve(args):
         budget = float(os.environ.get("ACEMUSIC_AUDIO_VRAM_GIB", default_low_gib)) * 2**30
         total = gpu_total_memory(device)
         gpu_set_memory_fraction(min(1.0, budget / total), device)
-    elif is_gpu_type(device.type) and (
+    elif gpu and not shared and (
         os.environ.get("ACEMUSIC_AUDIO_VRAM_GIB") is not None
         or (is_xpu_type(device.type) and gpu_total_memory(device) <= 13 * 2**30)
     ):
@@ -151,6 +258,15 @@ def serve(args):
             synchronize()
     if low_vram:
         dit, decoder = take_turns(dit, decoder, device)
+    elif shared:
+        accelerator = gpu_api(device.type)
+        log.info(
+            "models loaded: {:.2f} GiB on {} ({:.2f} GiB held by the allocator)",
+            accelerator.memory_allocated(device) / 2**30,
+            device,
+            accelerator.memory_reserved(device) / 2**30,
+        )
+        dit, decoder = return_cache(dit, decoder, device)
 
     handle = torch.inference_mode()(
         audio_handler(

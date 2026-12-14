@@ -26,6 +26,7 @@
 | --- | --- |
 | 地址 | `http://127.0.0.1:23765`。如果其他程序占用了该端口，服务会依次查找下一个空闲端口，最多到 23784；`acemusic ps` 会显示当前使用的地址。 |
 | 访问范围 | 服务仅监听这台电脑上的连接，无需登录或密钥。如果要从另一台机器访问，你需要自行转发端口，例如使用 SSH 隧道。 |
+| Host 与 Origin | 为了不让浏览器里的网页访问 API，服务只接受 `Host` 为 `localhost`、`127.0.0.1` 或 `[::1]`（任意端口）的请求，并拒绝 `Origin` 来自其他网站的 `POST`。`curl` 等命令行工具和 SSH 隧道（`ssh -L`）无需额外设置。反向代理须发送回环地址的 `Host`，或在服务启动时用 `ACEMUSIC_ALLOWED_HOSTS`（逗号分隔）列出自己的域名。 |
 | 方法 | `GET` 用于读取，`POST` 用于修改。不使用其他方法。 |
 | 请求体和响应体 | 除音频、图片和上传内容外，请求和响应均为 UTF-8 编码的 JSON。无字段的 `POST` 请求可使用 `{}` 或空请求体。JSON 请求大小上限为 64 kB。 |
 | 启动 | API 不会启动服务。使用 `acemusic service start` 或打开桌面应用来启动服务。 |
@@ -158,7 +159,7 @@ with urllib.request.urlopen(f"{ACE}/api/sessions/{song['id']}/flac") as audio:
 
 ### `POST /api/model/initialize`
 
-用 `{"weight_bits": 4}` 重新加载语言模型，可选择 4、8 或 16 位精度。此接口适用于 MLX 后端，且要求没有正在生成或排队的歌曲。响应状态码为 202，响应体与 `/api/info` 相同；持续读取 `/api/info`，直到 `readiness` 恢复为 `ready`。
+用 `{"weight_bits": 4}` 重新加载语言模型，可选择 4、8 或 16 位精度。此接口适用于 MLX 后端，且要求没有正在生成或排队的歌曲。响应状态码为 202，响应体与 `/api/info` 相同；持续读取 `/api/info`，直到 `readiness` 恢复为 `ready`。加载成功的精度会以 `mlx_bits` 保存在设置文件中，下次启动时除非指定 `--bits`，否则会再次加载该精度。
 
 ### `POST /api/shutdown`
 
@@ -203,14 +204,15 @@ curl -s -X POST $ACE/api/sessions -d '{
 | --- | --- | --- |
 | `caption` | 文本 | 描述歌曲的声音：风格、乐器、情绪、人声、速度 |
 | `lyrics` | 文本 | 带有 `[Verse]` 等段落标签的歌词；生成纯音乐时留空 |
-| `duration` | 秒 | 目标时长，至少为 0.08。超过 600 的值按 600 处理。未指定时由模型决定。 |
+| `duration` | 秒 | 留空表示自动。ACE-Step 和 YuE2 也接受 `-1`。Flash 支持 0.08–600 秒，YuE2 支持 1–360 整秒，ACE-Step 1.5 支持 10–600 整秒，1.0 支持 10–240 整秒。 |
+| `yue2_cot` | 文本 | 仅原生 YuE2 使用。`full` 生成旋律与和弦，`melody` 只生成旋律，`off` 跳过 ABC。新歌默认 `full`，提供乐谱时默认 `melody`，有乐谱时不可选 `off`。 |
 | `max_duration` | 秒 | 时长上限；较小的 `max_duration` 也会限制 `duration` |
 | `seed` | 整数 | 采样随机种子。未提供或为负数时，服务会随机选取一个，并通过 `options.seed` 返回。 |
 | `abc` | 布尔值 | `true`：生成音乐前先写乐谱 |
 | `music` | 布尔值 | `false`：只生成乐谱，不生成音频 |
 | `score` | 文本 | 按提供的 ABC 乐谱生成，省去模型写谱的步骤。乐谱中的速度、调性和拍号会写入构思。 |
 | `bpm`, `keyscale`, `timesignature` | 数值、文本、数值 | 覆盖构思中的速度、调性（`"B♭ major"`）和每小节拍数 |
-| `streaming` | 布尔值 | `false`：在最后一次性渲染音频。默认为 `true`。 |
+| `streaming` | 布尔值 | Flash 默认开启流式。ACE-Step 1.5 设为 `true` 可开启流式。YuE2 和 ACE-Step 1.0 仅支持整曲生成。 |
 | `batch` | 整数 | 要开始生成的歌曲数量，随机种子依次为 `seed`、`seed + 1`、…… |
 | `concurrency` | 1 到 4 | 队列中可同时生成的新歌曲数量。默认为 1。 |
 | `workspace` | 文本 | 歌曲存入的曲库工作区 ID |
@@ -237,6 +239,8 @@ curl -s -X POST $ACE/api/sessions -d '{
 ## 跟踪生成进度
 
 ### `GET /api/sessions/{id}/events?since=N`
+
+加上 `&progress=1` 可同时读取最新的 `progress`。当前没有计数或任务已结束时为 `null`。`stage` 取值为 `first_window`（流式首窗音乐 token）、`music`（全曲音乐 token）或 `dit`（本轮扩散步数）。用 `current` 除以 `total` 得到当前阶段的进度。YuE2 自动时长在模型结束前无法确定全曲长度，此时 `total` 为 `null`。进度不占用事件序号。
 
 返回编号 N 之后的事件，每次最多 256 个，同时返回歌曲状态。
 
@@ -380,6 +384,7 @@ curl -s "$ACE/api/sessions?q=jazz&sort=newest&offset=0"
 
 | 参数 | 含义 |
 | --- | --- |
+| `source` | 加上 `source=1` 可为每首歌返回 `source`。上传音频返回 `{"upload": true}`，不包含文件名。生成歌曲返回 `model` 和已保存的 `step_lm`、`step_dit`、`step_vae`。 |
 | `q` | 搜索文本 |
 | `offset` | 跳过的歌曲数量；当 `more` 为 `true` 时，将其增加 20 以获取下一页 |
 | `sort` | `newest`（默认）、`oldest`、`liked` |
@@ -453,11 +458,17 @@ curl -s -X POST $ACE/api/library/upload -H 'X-Filename: original.flac' --data-bi
 
 <a id="get-apisettings-and-post-apisettings"></a>
 
+### `GET /api/models/installed`
+
+在本机检查当前模型目录。`flash`、`step10` 和 `yue2` 返回是否可用。`step15` 列出已安装的 `[LM, DiT, VAE]` 组合。
+
 ### `GET /api/settings` 和 `POST /api/settings`
 
 `GET` 返回当前使用的文件夹：`{"models": DIR, "audio": DIR}`。
 
-向 `POST` 发送 `{"models": DIR, "audio": DIR}`，会保存文件夹设置，并重启服务以使用这些文件夹；响应状态码为 202，内容为 `{"restarting": true}`。模型文件夹必须包含 `lm`、`dit` 和 `decoder`。正在生成歌曲时，此请求会被拒绝。
+向 `POST` 发送 `{"models": DIR, "audio": DIR}`，会保存文件夹设置，并重启服务以使用这些文件夹；响应状态码为 202，内容为 `{"restarting": true}`。服务会按所选模型检查必需文件。正在生成歌曲时，此请求会被拒绝。
+
+切换时保留当前目录和已保存的参数。`launch.model` 可选 `flash`、`yue2`、`ace-step-1.5` 或 `ace-step-1.0`。1.5 从已安装列表选一组，依次填入 `step_lm`、`step_dit` 和 `step_vae`。
 
 同一请求还可通过可选的 `launch` 对象保存模型运行方式：`{"mode": "auto"}` 使用针对 GPU 自动选择的配置；也可使用 `{"mode": "manual", …}`，并指定 `precision`、`staged`、`low_vram`、`split_vocab`、`decoder_half` 中的任意字段。
 
@@ -512,6 +523,7 @@ curl -s -X POST $ACE/api/library/upload -H 'X-Filename: original.flac' --data-bi
 | 状态码 | 情况 |
 | --- | --- |
 | 400 | 请求有误，或 `POST` 中指定的歌曲不存在 |
+| 403 | `Host` 不是回环地址，或 `POST` 来自其他网站的页面（见[基础说明](#基础说明)） |
 | 404 | `GET` 中指定的歌曲不存在（`{"error": "unknown session or range"}`），或路径不属于 API（此时返回 HTML 页面） |
 | 409 | 需要 SheetSage2，但尚未安装 |
 | 502 | 处理请求时模型进程发生故障 |

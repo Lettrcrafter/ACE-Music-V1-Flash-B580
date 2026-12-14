@@ -1,4 +1,5 @@
 //! Installation support shared by the terminal client and desktop launcher.
+pub mod addons;
 pub mod address;
 pub mod fetch;
 pub mod hardware;

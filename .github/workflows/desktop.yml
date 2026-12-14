@@ -118,7 +118,8 @@ jobs:
           test "$(rustc --print host-tuple)" = "$TARGET"
           # Include file names, modes and contents, even for deleted or renamed embedded files.
           input_hash=$(git ls-tree -r HEAD -- Cargo.toml Cargo.lock .cargo .gitattributes rust-toolchain rust-toolchain.toml \
-            src/crates/acemusic acemusic pyproject.toml uv.lock skills/acemusic/references/cli.md \
+            src/crates/acemusic acemusic src/web src/desktop/launcher \
+            pyproject.toml uv.lock skills/acemusic/references/cli.md \
             .github/workflows/desktop.yml | git hash-object --stdin)
           compiler=$(rustc -vV | git hash-object --stdin)
           echo "key=cli-v1-$TARGET-$PROFILE-$ImageVersion-$compiler-$input_hash" >> "$GITHUB_OUTPUT"
@@ -162,7 +163,7 @@ jobs:
         if: contains(matrix.tasks, 'check-desktop')
         run: |
           for script in src/desktop/launcher/*.js; do node --check "$script"; done
-          node --test src/tests/web/locales.test.cjs
+          node --test src/tests/web/*.test.cjs
           python src/tools/build_desktop.py --target "$TARGET" --cli-binary "target/$PROFILE/acemusic$SUFFIX" --stage-only
           cargo clippy --locked --manifest-path src/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
           cargo test --locked --manifest-path src/desktop/src-tauri/Cargo.toml

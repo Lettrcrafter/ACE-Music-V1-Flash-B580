@@ -26,6 +26,7 @@
 | `GET /api/startup` | `models`（按名称、路径和后端记录的最新加载状态）、`models_root`、`warmup`（各组件工作进程的累计耗时，单位为秒，以及状态）、`hardware`（设备、平台，以及 GPU 的内存类型、总字节数和可用字节数；字段为 null 表示数据不可用；Apple 可用内存为启动时采样得到的估计值）、`readiness`、`seconds`（上报的加载和预热时长；就绪后为最终值）。模型状态包含 `name`、`path`、`backend`、`status`（`loading`、`loaded`、`failed`），完成时包含实测耗时 `seconds`，失败时包含 `error`。空列表表示尚未收到加载测量数据。 |
 | `GET /api/service/config` | 只读的启动选项（值为字符串）、解析后的模型和音频目录，以及可用的运行时后端、设备和精度。复用服务时，用于核对显式指定的 `service start` 选项；响应中未提供的值无法确认。 |
 | `POST /api/shutdown` `{}` | 请求服务正常关闭（202，`{"shutting_down":true}`）；停止接收新的生成任务，并执行与 Ctrl-C 相同的执行器和工作进程清理。请求已受理仅表示开始关闭，关闭过程尚未完成。此后的设置写入会被拒绝，以免关闭过程变成重启。 |
+| `GET /api/models/installed` | 在本机检查当前模型目录。`flash`、`step10` 和 `yue2` 返回是否可用。`step15` 列出已安装的 `[LM, DiT, VAE]` 组合。 |
 | `GET /api/settings` | `models`、`audio`：当前使用的文件夹 |
 | `POST /api/settings` `{"models": DIR, "audio": DIR, "launch": {...}}` | 保存文件夹设置，并使用这些文件夹重启服务（202）。`launch` 为可选项，省略时保留已保存的启动配置：`{"mode": "auto"}` 使用为 GPU 选择的配置；`{"mode": "manual", ...}` 可包含 `precision`、`staged`、`low_vram`、`split_vocab`、`decoder_half` 中的任意选项。未知字段或错误类型会被拒绝。`GET /api/launch` 返回推荐配置和实际应用的配置。 |
 | `GET /api/desktop` | `close_to_tray`：关闭桌面窗口时的行为 |
@@ -67,7 +68,8 @@
 | `seed` | 整数；省略或为负数时随机选取一个种子 |
 | `abc` | `true`：先写乐谱，再生成音乐 |
 | `music` | `false`：只生成乐谱 |
-| `score` | 提供要遵循的 ABC 乐谱，代替模型自行编写（用于翻唱）；设置 `abc`，并将乐谱的速度、调性和拍号写入构思 |
+| `score` | Flash 和 YuE2 跟随的 ABC 乐谱。Flash 会把速度、调性和拍号写入构思 |
+| `reference_id` | 仅 ACE-Step 1.5，曲库里已完成且有音频的歌曲完整 ID |
 | `bpm`, `keyscale`, `timesignature` | 替换构思中的对应值（`keyscale` 如 `B♭ major`，`timesignature` 为每小节的拍数） |
 | `streaming` | `false`：在最后一次性渲染音频 |
 | `batch` | 歌曲数量，各首使用的随机种子为 `seed`、`seed+1`、… |
@@ -115,7 +117,7 @@
 
 | 请求 | 响应 |
 | --- | --- |
-| `GET /api/sessions?q=&offset=&workspace=&playlist=&sort=newest` | `{"sessions": [20 rows], "more"}`；每行包含 `id`、`title`、`caption`、`status`、`seconds`、`updated`、`seed`、`rating`、`workspace` |
+| `GET /api/sessions?q=&offset=&workspace=&playlist=&sort=newest` | `{"sessions": [20 rows], "more"}`；每行包含 `id`、`title`、`caption`、`status`、`seconds`、`updated`、`seed`、`rating`、`workspace` 加上 `source=1` 可为每首歌返回 `source`。上传音频返回 `{"upload": true}`，不包含文件名。生成歌曲返回 `model` 和已保存的 `step_lm`、`step_dit`、`step_vae`。 |
 | `POST /api/library/upload`（请求体：音频文件；请求头 `X-Filename`、`X-Workspace` 的值使用 URL 编码） | 只有音频的新歌曲；标题、描述和歌词取自文件标签 |
 | `GET /api/library` | 工作区和歌单 |
 | `POST /api/library` `{"action": …}` | `create_workspace` / `create_playlist` `{name}`、`rename_…` `{id, name}`、`delete_…` `{id}`、`add_song` / `remove_song` `{id, song}` |
@@ -134,4 +136,4 @@
 | `GET /api/cover` | SheetSage2：`ready`、`folder`、`device`、`error` |
 | `POST /api/cover/setup` `{"folder": DIR}` | 检查 SheetSage2 文件夹（`SheetSage2/`、`MERT-v2-FullSong/`、`.venv/`），确认可用后保存该文件夹设置 |
 
-翻唱时，调用 `POST /api/sessions`，将另一首歌曲的乐谱作为 `score`，并将该歌曲的时长作为 `duration`。
+翻唱前先查询 `GET /api/info`。调用 `POST /api/sessions` 时，ACE-Step 1.5 只传 `reference_id` 作为参考，省略 `score` 和 `abc`，服务会读取原曲和时长。Flash 和 YuE2 传 `score` 和 `duration`，YuE2 用不超过 360 秒的整数。ACE-Step 1.0 不支持翻唱。

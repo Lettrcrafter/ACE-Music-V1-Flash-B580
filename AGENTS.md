@@ -29,7 +29,7 @@ and in Claude Code, `/plugin marketplace add ACE-Music/ACE-Music-V1-Flash`, then
 | `acemusic/engine.py` | Local model executor; no business queue, HTTP or public state writes |
 | `acemusic/session.py`, `artwork.py` | A song's computation state (token cursors, latents, audio) and its drawn cover |
 | `acemusic/lm/`, `options.py` | The language model's stages (`stages.py`), prompt format (`contract.py`), loop (`flash_loop.py`) and request options |
-| `acemusic/host/` | Hardware facts, UTF-8 streams, logging and load reports |
+| `acemusic/host/` | Hardware facts, UTF-8 streams, the PATH for tools such as FFmpeg, logging and load reports |
 | `acemusic/pipeline.py`, `timeline.py` | Workers and streaming windows |
 | `acemusic/backend/{mlx,pytorch,cpp}` | The three backends; `backend/README.md` covers PyTorch, vLLM, Windows, low memory and C++ |
 | `acemusic/cover/library.py`, `sheetsage2_runner.py` | Uploads and SheetSage2 scores for covers |
@@ -37,7 +37,7 @@ and in Claude Code, `/plugin marketplace add ACE-Music/ACE-Music-V1-Flash`, then
 | `src/cpp/` | The C++ programs and model converters; `tools/acemusic-lm.cpp` is the language-model process and `tools/lm-report.h` its start-up report |
 | `skills/acemusic/` | The agent skill; `references/cli.md` is generated from the parser (see below) |
 
-- Tests: `cargo build --locked`, then `python -m unittest discover -s tests` (no models needed; some tests call `target/debug/acemusic`).
+- Tests: `cargo build --locked`, then `python -m unittest discover -s src/tests -t src` (no models needed; some tests call `target/debug/acemusic`).
 - Desktop builds: `python src/tools/build_desktop.py --debug --no-bundle`; requires the Tauri CLI and platform build dependencies. After staging the sidecar, run `cargo clippy --locked --manifest-path src/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings` and `cargo test --locked --manifest-path src/desktop/src-tauri/Cargo.toml`. See `docs/desktop.md`. The default Cargo member remains the CLI.
 - Python installs do not build Rust. Native builds embed the matching Python sources and `uv.lock`; run `uv lock` after dependency changes. Never run managed runtime setup or real model acceptance merely to check desktop compilation; use the fake-uv tests.
 - After changing the command line's options, run `python src/tools/write_cli_reference.py`: it rewrites `skills/acemusic/references/cli.md` from the parser, and a test fails until it matches.

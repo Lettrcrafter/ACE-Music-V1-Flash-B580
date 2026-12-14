@@ -64,6 +64,9 @@ def worker(kind):
                 send(dict(event="result", status="complete", **tag))
             if "group" in request:
                 send(dict(event="group_end"))
+        elif "prefetch_condition" in request:
+            # The fixture has no text encoder weights to read ahead.
+            send(dict(result={"prefetch": False}))
         elif "prepare_condition" in request:
             send(dict(result=dict(seconds=0.001, finished_at=time.perf_counter())))
         elif "music_tokens" in request:
@@ -209,6 +212,12 @@ class ProfileTest(unittest.TestCase):
                 self.assertEqual(row["delta_" + field], expected)
         self.assertEqual(self.cli("--list")[0]["id"], run["id"])
         self.assertEqual(report, json.loads(Path(report["report_path"]).read_text()))
+        # The report keeps the launch it measured, as GET /api/launch describes it.
+        self.assertEqual(report["launch"], self.api("/api/launch"))
+        self.assertNotIn("launch", self.api("/api/profile?compact=1&id=" + run["id"]))
+        saved_json = self.out / "saved.json"
+        self.cli("--show", run["id"], "--save", str(saved_json))
+        self.assertEqual(json.loads(saved_json.read_text(encoding="utf-8")), report)
         self.assertEqual(report["suite"]["name"], "Reference songs (4)")
         self.assertEqual(report["rows"][0]["statistics"]["ar_stages"]["music"]["tokens"]["n"], 4)
         saved = Path(report["markdown_path"]).read_bytes()
