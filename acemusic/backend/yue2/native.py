@@ -88,7 +88,7 @@ class NativePipeline(WholeSong):
     backend = "pytorch"
 
     def __init__(self, args):
-        from ...host.accelerator import enable_gpu_compatibility
+        from ...host.accelerator import default_gpu_device, enable_gpu_compatibility
 
         enable_gpu_compatibility()
         root = args.models / "yue2"
@@ -96,10 +96,11 @@ class NativePipeline(WholeSong):
         from yue2.pipeline import YuE2Pipeline
         from yue2.protocol import GenerationConfig
 
+        target_device = args.audio_device or default_gpu_device()
         self.pipe = YuE2Pipeline(
             root,
             root / "vae",
-            device=args.audio_device or "auto",
+            device=target_device,
             generation_config=GenerationConfig(ode_steps=16),
             progress=False,
         )
