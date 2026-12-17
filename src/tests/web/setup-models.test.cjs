@@ -109,7 +109,7 @@ test('weight links track each selection and its third-party dependencies', () =>
   assert.ok(html.indexOf('id="weight-licenses"') > html.indexOf('src="sheetsage.svg"'));
   assert.ok(html.indexOf('id="weight-licenses"') < html.indexOf('id="step-options"'));
   const links = [...html.matchAll(/<a id="\w+-license" href="https:\/\/[^"]+"([^>]+)>/g)];
-  assert.equal(links.length,6);
+  assert.equal(links.length,10);
   for (const link of links) assert.match(link[1],/target="_blank" rel="noopener noreferrer"/);
 });
 
@@ -131,4 +131,86 @@ test('a late model inspection cannot replace the latest folder or its download p
   await old;
   assert.equal(plans,1);
   assert.equal(page.inspection.path,'/new');
+});
+
+test('a download-only package is fetched without becoming a startup choice', () => {
+  const page = setup();
+  page.onboarding.audio_models = { 'cpp-other-demo': { kind: 'other', download_only: true } };
+  page.$('cpp-other-demo').checked = true;
+  const request = vm.runInContext('downloadRequest()', page);
+  assert.deepEqual([...request.audiocpp], ['cpp-other-demo']);
+  assert.deepEqual([...page.playableModels()], ['flash']);
+  page.$('flash').checked = false;
+  assert.deepEqual([...page.playableModels()], []);
+});
+
+test('speech and effects share a download but only the chosen model starts', () => {
+  const page = setup();
+  page.onboarding.settings = { launch: { model: 'flash', mode: 'manual', lora: '/old' } };
+  page.onboarding.audio_pin = 'test-pin';
+  page.onboarding.audio_models = { supertonic: { kind: 'tts' }, 'moss-sfx': { kind: 'sfx' } };
+  page.$('flash').checked = false;
+  page.$('supertonic').checked = true;
+  page.$('moss-sfx').checked = true;
+  page.$('sheetsage2').checked = true;
+  const request = vm.runInContext('downloadRequest()', page);
+  assert.equal(request.addons_only, true);
+  assert.deepEqual([...request.audiocpp], ['supertonic', 'moss-sfx']);
+  assert.deepEqual([...page.playableModels()], ['supertonic', 'moss-sfx']);
+  vm.runInContext(source.slice(source.indexOf('function launchChoices()'),
+    source.indexOf("document.querySelectorAll('[data-go]")), page);
+  page.$('startup-model').value = 'moss-sfx';
+  assert.deepEqual({ ...page.launchChoices() }, {
+    mode: 'auto', model: 'audiocpp', audiocpp: 'moss-sfx', audiocpp_version: 'test-pin',
+  });
+  page.$('moss-sfx').checked = false;
+  assert.equal(page.launchChoices().audiocpp, 'supertonic');
+  page.onboarding.saved_engine = ['supertonic', 'custom1'];
+  assert.equal(page.launchChoices().audiocpp_version, 'custom1');
+  page.onboarding.saved_engine = ['moss-sfx', 'custom1'];
+  assert.equal(page.launchChoices().audiocpp_version, 'test-pin');
+});
+
+test('a stalled plan offers retry, then an unpriced package can start a download', async () => {
+  const page = setup();
+  page.onboarding.audio_models = { kokoro: { kind: 'tts', label: 'Kokoro 82M' } };
+  page.$('flash').checked = false;
+  page.$('kokoro').checked = true;
+  let expire;
+  Object.assign(page, {
+    setTimeout: callback => { expire = callback; },
+    clearTimeout() {},
+    invoke: () => new Promise(() => {}),
+  });
+  vm.runInContext(source.slice(source.indexOf('async function askOffer()'),
+    source.indexOf('function showDownloading(')), page);
+  const pending = page.askOffer();
+  expire();
+  await pending;
+  assert.equal(page.$('download').textContent, 'retry');
+  assert.equal(page.$('download').disabled, false);
+  page.invoke = async () => ({
+    folders: ['kokoro'], unknown_size: true, needs_install: true, remaining_bytes: 0, bytes: 0,
+  });
+  vm.runInContext('failure=null', page);
+  await page.askOffer();
+  assert.equal(page.$('download').disabled, false);
+  assert.equal(page.$('download').textContent, 'download.install');
+  assert.equal(page.$('download-size').textContent, '');
+  assert.equal(page.$('download-text').textContent, 'download.offer');
+});
+
+test('Catalog search matches one package, including its language and known download size', () => {
+  const page = setup();
+  const family = { title:'Qwen3-TTS', languages:['zh-CN','en','ar-MSA','auto','50+ languages'] };
+  const variants = [
+    ['custom', { ...family, package:'custom_voice_q8' }],
+    ['base', { ...family, package:'qwen3_tts_0_6b_base_bf16', size:2 ** 31 }],
+  ];
+  const ids = (...args) => page.matchingPackages(variants, ...args).map(([id]) => id);
+  assert.deepEqual(ids('qwen3_tts_0_6b_base_bf16', '', 0), ['base']);
+  assert.deepEqual(ids('qwen3 bf16', 'zh', 4), ['base']);
+  assert.deepEqual(ids('', 'ar', 4), ['base']);
+  assert.deepEqual(ids('', 'fr', 0), []);
+  assert.deepEqual(ids('', 'zh', 1), []);
 });

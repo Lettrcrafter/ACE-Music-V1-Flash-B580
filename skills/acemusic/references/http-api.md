@@ -61,6 +61,9 @@ Sample counts distinguish actual attempts from resolved work, which includes uns
 | `score` | ABC input for Flash or YuE2. Flash also uses its tempo, key and metre in the plan |
 | `reference_id` | ACE-Step 1.5 only. Full ID of a completed library recording with audio |
 | `bpm`, `keyscale`, `timesignature` | Replace the plan's values (`keyscale` like `B♭ major`, `timesignature` the beats per bar) |
+| `language` | The plan's vocal language, one code such as `en` |
+| `plan_caption` | Replaces the plan's description (up to 2048 characters); the music tokens and the DiT follow it. Placeholders (`N/A`) and model markers are refused. |
+| `plan_caption_prompt` | `true`: the stages after the plan read `plan_caption` in place of `caption`. Needs `plan_caption`; description, lyrics and headings must fit 4096 characters. Default `false`. |
 | `streaming` | `false`: render the audio once at the end |
 | `batch` | Number of songs, with seeds `seed`, `seed+1`, … |
 | `concurrency` | 1–4: how many queued new songs may be generated at once (the language model decodes them together); default 1, one after another |

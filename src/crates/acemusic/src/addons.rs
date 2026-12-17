@@ -369,6 +369,8 @@ fn install_sheetsage2(models: &Path, progress: &mut impl FnMut(&str)) -> Result<
     if !python.is_file() {
         let mut create = Command::new(&uv);
         runtime::isolate(&mut create);
+        #[cfg(target_os = "macos")]
+        crate::fetch::mac_proxy::installer(&mut create);
         create.args(["venv", "--no-project", "--python", "3.11"]);
         // PATH can contain Intel Homebrew even when the app is running natively.
         if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
@@ -379,6 +381,8 @@ fn install_sheetsage2(models: &Path, progress: &mut impl FnMut(&str)) -> Result<
     }
     let mut pip = Command::new(&uv);
     runtime::isolate(&mut pip);
+    #[cfg(target_os = "macos")]
+    crate::fetch::mac_proxy::installer(&mut pip);
     pip.args(["pip", "install", "--python"]).arg(&python);
     // The service supplies lossless FLAC. SoundFile also works on machines
     // where the GUI process has no system FFmpeg on PATH.

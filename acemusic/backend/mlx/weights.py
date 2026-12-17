@@ -108,6 +108,9 @@ class Qwen(Weights):
         self.prefix = "model." if "model.embed_tokens.weight" in self.w else ""
         self.depth = cfg["num_hidden_layers"]
         self.base = cfg.get("rope_theta", 1e6)
+        self.quantize_ar(bits)
+
+    def quantize_ar(self, bits):
         self.quantize(bits, lambda key: ".nar_" not in key and (".layers." in key or key == "lm_head.weight"))
 
     def forward(self, ids, incremental=None):

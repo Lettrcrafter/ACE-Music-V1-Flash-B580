@@ -15,7 +15,7 @@
 **ACE Music v1 Flash** 是 ACE Music v1 专为本地推理训练的版本；ACE Music v1 在 [AA](https://artificialanalysis.ai/music/leaderboard/vocals) 榜单上排名第一。Flash 推理速度快，在我们通过 [WSB](https://huggingface.co/datasets/m-a-p/WildSongBench) 和 [ASB](docs/RESULTS.md#ace-song-bench-asb) 对比的开放权重模型中，歌曲质量和提示词遵循度得分均为最高。它以 [Qwen3.5 2B](https://huggingface.co/Qwen/Qwen3.5-2B-Base) 为基础，将其改造成[**循环 Transformer**](https://arxiv.org/abs/2610.23036)，能在你自己的电脑上以快于播放的速度流式生成整首歌曲。开源、免费、本地优先。如果你不想安装，也可以在 [acemusic.ai](https://acemusic.ai/acemusic-v1-flash/) 在线体验。
 
 <p align="center">
-  <a href="#models"><b>模型</b></a> ·
+  <a href="docs/MODELS.md"><b>模型</b></a> ·
   <a href="#install"><b>安装</b></a> ·
   <a href="#evaluation"><b>评估</b></a> ·
   <a href="#architecture"><b>架构</b></a> ·
@@ -28,28 +28,22 @@
 </p>
 
 <p align="center">
-  <img src="../../images/app-page.gif" alt="在创作区切换已安装的模型，在设置里配置 ACE-Step 1.5，在曲库中查看每首歌的来源。" width="100%">
+  <img src="../../images/app-page.gif" alt="用 Flash 从描述和歌词开始，调整速度、查看乐谱并导出 MP3" width="100%">
 </p>
+
+<p align="center"><a href="docs/APP.md#make-a-song">Flash 创作教程</a> · <a href="docs/APP.md#the-score">编辑乐谱</a> · <a href="docs/APP.md#cover-a-song">翻唱歌曲</a></p>
 
 <a id="models"></a>
 
-### 选择生成模型
-
-| 模型 | 适合的场景 |
-| --- | --- |
-| **Flash** | 默认首选。风格均衡，适合细致的指令和实验性音乐，可边生成边听。 |
-| **YuE2** | 推荐中文流行。可选旋律与和弦、仅旋律或不使用 ABC 乐谱。 |
-| **ACE-Step 1.5** | 适合翻唱和重新编曲。默认采用 4B 语言模型和 XL SFT，也可选步数更少的 Turbo。 |
-| **ACE-Step 1.0** | 直接根据风格标签和歌词生成，无需音乐语言模型。 |
-
-首次设置时可多选模型，以后也能从「设置」补装模型或 SheetSage2。点击「创作」旁的模型名，选择配置并确认重启服务，描述、歌词和种子都会保留。命令行指定的模型无法在页面切换。
+桌面应用在同一创作页支持[歌曲、语音和音效等多种音频模型](docs/MODELS.md)。
 
 ### Flash 的主要功能
 
 - 🎤 **一条提示词，生成一整首歌。** 根据描述和可选的歌词，生成最长 10 分钟的 48 kHz 立体声歌曲，支持 30 种语言演唱，也可以生成纯音乐。
 - ⚡ **边生成边听。** RTX 5090 上 4.4 秒、M5 Max 上 10.7 秒就能听到首段音频；一首 3 分 40 秒的歌只需 55 秒就能生成完毕。
 - 💻 **你的电脑就够用。** 支持 Apple 芯片（Apple silicon）、NVIDIA、AMD、Vulkan 或 CPU，最低可在配备 8 GB 显存的笔记本 GPU 上运行。
-- 🎼 **乐谱由你修改。** Flash 可以先用 ABC 记谱法写出旋律和和弦，再按你的修改生成音乐，也能翻唱你提供的歌曲。
+- 🎼 **乐谱由你修改。** Flash 可以先用 ABC 记谱法写出旋律和和弦，再按你的修改生成音乐，也能翻唱你提供的歌曲。可以只升降人声八度，也可以给整份乐谱移调。
+- 🎛️ **Plan · JSON** 生成音频前可先预览 Plan，修改描述、语言、速度、调性、拍号和时长。也可以把创作参数保存为 JSON，之后再导入。
 - 🧰 **一个程序，多种用法。** `acemusic` 既是桌面应用、网页和命令行工具，也提供带 HTTP API 的后台服务和智能体技能。
 
 <a id="install"></a>
@@ -58,11 +52,12 @@
 
 **下载应用。** [最新版本](https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/latest) 提供各平台的安装包：macOS 使用 `.dmg`，Windows 使用 `.exe` 或 `.msi` 安装程序，Linux 使用 `.deb`、`.rpm` 或 `.AppImage`。首次启动时，应用会选择适合你 GPU 的配置并下载模型。直接下载最新版本：[macOS（Apple 芯片）](https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/latest/download/ACE-Music-macOS-arm64.dmg) · [Windows](https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/latest/download/ACE-Music-Windows-x64-setup.exe) · [Linux AppImage](https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/latest/download/ACE-Music-Linux-x86_64.AppImage)。之后应用会自动更新。
 
-**macOS 提示“ACE Music”已损坏、无法打开？** 应用暂未经过 Apple 签名。先把它拖到“应用程序”，在终端运行下面的命令，再重新打开：
+**在 macOS 上首次打开**
 
-```sh
-xattr -cr "/Applications/ACE Music.app"
-```
+1. 打开 `.dmg`，将 **ACE Music** 拖到“应用程序”文件夹，再从该文件夹打开它。
+2. 如果 macOS 提示无法验证此应用，确认下载来源可信后，前往“系统设置”→“隐私与安全性”，向下滚动并点按“仍要打开”。在 macOS 14 上，也可以在访达中右键点按 **ACE Music**，选择“打开”。
+
+如果 macOS 提示应用“已损坏”，请删除该副本，从上方的官方发布页重新下载。[查看 Apple 说明](https://support.apple.com/zh-cn/102445)
 
 **也可以从终端安装。** 一条命令即可安装程序、Python 环境和适合你 GPU 的模型：
 
@@ -86,8 +81,6 @@ acemusic run "your description of the song" --lyrics-file lyrics.txt -o song.fla
 📖 **[安装指南](docs/INSTALL.md)**：各类电脑的配置要求（约 13 GB 磁盘空间，最低 8 GB 显存）、所有后端与精度选项，以及从源码安装的方法。
 
 在「提示词」中可以按来源、语言和风格筛选示例。点击「使用」只会填入描述和歌词。底部播放栏的音量按钮控制试听音量，不影响导出的音频。
-
-Apple 芯片的 Mac 可以用 MLX 直接加载这四个系列的原版权重。流式生成、设备适配和命令行用法见[模型安装指南](docs/INSTALL.md#模型)。
 
 <a id="evaluation"></a>
 
@@ -181,6 +174,7 @@ npx skills add ACE-Music/ACE-Music-V1-Flash
 | 文档 | 内容 |
 | --- | --- |
 | [安装与模型](docs/INSTALL.md) | 各类电脑与精度选项、8 GB 模式、从源码安装、模型存放位置 |
+| [可选的 audio.cpp 后端](docs/AUDIOCPP.md) | 按任务使用本地 GGUF 模型，安装、更新和回退推理后端 |
 | [摩尔线程 GPU](docs/MUSA.md) | 手动准备 MUSA 环境：PyTorch、vLLM 与 MATE，以及这张卡支持的精度 |
 | [命令行](docs/CLI.md)与[命令参考](skills/acemusic/references/cli.md) | 按任务介绍所有命令，并列出全部选项 |
 | [应用指南](docs/APP.md)与[桌面客户端](docs/desktop.md) | 网页和桌面应用：生成、编辑和翻唱歌曲，以及曲库和设置 |
@@ -197,7 +191,7 @@ npx skills add ACE-Music/ACE-Music-V1-Flash
 
 ## 许可证
 
-本仓库的源码采用 [Apache License 2.0](../../../LICENSE)。模型权重采用 [ACE Music v1 Flash Community License Agreement](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/blob/main/LICENSE) 发布。第三方组件保留各自的许可证，详见[致谢与第三方代码](docs/ACKNOWLEDGEMENTS.md)。
+本仓库的源码采用 [Apache License 2.0](../../../LICENSE)。Flash 权重采用 [ACE Music v1 Flash Community License Agreement](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/blob/main/LICENSE) 发布。第三方组件保留各自的许可证，详见[致谢与第三方代码](docs/ACKNOWLEDGEMENTS.md)。 [模型包与许可](../../catalog/models.md)
 
 <a id="citation"></a>
 

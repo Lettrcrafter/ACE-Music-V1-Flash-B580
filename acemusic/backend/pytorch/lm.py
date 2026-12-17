@@ -11,6 +11,8 @@ from threading import Lock, Thread
 from time import perf_counter, sleep
 from uuid import uuid4
 
+from ...host.windows_cache import configure_vllm_cache
+
 
 def _prefer_wheel_rocm():
     """Make this process and vLLM's subprocesses load the ROCm runtime shipped with PyTorch.
@@ -194,6 +196,8 @@ class AceMusicFlashLoopLM(LMStages):
         kv_cache_memory_bytes=None,
         gpu_memory_utilization=None,
     ):
+        if not enforce_eager:
+            configure_vllm_cache()
         enable_plugin()
         os.environ.setdefault("VLLM_USE_V2_MODEL_RUNNER", "1")
         if os.environ["VLLM_USE_V2_MODEL_RUNNER"] == "0":
@@ -397,7 +401,8 @@ class AceMusicFlashLoopLM(LMStages):
                     yield from self.engine.step()
             finally:
                 if self.engine.has_unfinished_requests():
-                    self.engine.abort_request(request_id)
+                    # vLLM iterates request IDs. A bare string would cancel one character at a time.
+                    self.engine.abort_request([request_id])
 
     def sample(self, state: dict, *, seed: int, limit: int, cancel, emit):
         """Emit new IDs as soon as vLLM reports them and abort only this request."""

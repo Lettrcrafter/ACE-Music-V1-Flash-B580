@@ -15,7 +15,7 @@
 **ACE Music v1 Flash** は、ACE Music v1 をローカル推論専用に学習したモデルです。ACE Music v1 は [AA](https://artificialanalysis.ai/music/leaderboard/vocals) で 1 位にランクされています。Flash は高速な推論に加え、[WSB](https://huggingface.co/datasets/m-a-p/WildSongBench) と [ASB](docs/RESULTS.md#ace-song-bench-asb) で比較した重み公開モデルの中で、曲の品質とプロンプトへの忠実度の両方で最高点を記録しています。[Qwen3.5 2B](https://huggingface.co/Qwen/Qwen3.5-2B-Base) を [**ループ型 Transformer**](https://arxiv.org/abs/2610.23036) に改変したモデルを基盤とし、手元のコンピューターで、再生にかかる時間より短い時間で曲全体をストリーミング生成します。オープンソースで無料、ローカル実行を第一に考えています。インストールせずに試すには、オンラインの [acemusic.ai](https://acemusic.ai/acemusic-v1-flash/) をご利用ください。
 
 <p align="center">
-  <a href="#models"><b>モデル</b></a> ·
+  <a href="docs/MODELS.md"><b>モデル</b></a> ·
   <a href="#install"><b>インストール</b></a> ·
   <a href="#evaluation"><b>評価</b></a> ·
   <a href="#architecture"><b>アーキテクチャ</b></a> ·
@@ -28,28 +28,22 @@
 </p>
 
 <p align="center">
-  <img src="../../images/app-page.gif" alt="作曲画面でモデルを切り替え、設定で ACE-Step 1.5 を調整し、ライブラリで各曲の生成元を確認する様子。" width="100%">
+  <img src="../../images/app-page.gif" alt="Flash で説明と歌詞から曲を作り、テンポを変えて楽譜を確認し、MP3 で保存する" width="100%">
 </p>
+
+<p align="center"><a href="docs/APP.md#make-a-song">Flash で曲を作る</a> · <a href="docs/APP.md#the-score">楽譜を編集する</a> · <a href="docs/APP.md#cover-a-song">曲をカバーする</a></p>
 
 <a id="models"></a>
 
-### 生成モデルを選ぶ
-
-| モデル | おすすめの用途 |
-| --- | --- |
-| **Flash** | 既定のモデル。幅広いジャンルや細かな指示、実験的な音作りに向いています。生成中に再生できます。 |
-| **YuE2** | 中国語のポップスに。メロディーとコード、メロディーのみ、ABC 譜なしから選べます。 |
-| **ACE-Step 1.5** | カバーやアレンジに。既定は 4B 言語モデルと XL SFT です。ステップ数が少ない Turbo も選べます。 |
-| **ACE-Step 1.0** | 音楽言語モデルを使わず、タグと歌詞から直接生成します。 |
-
-初回セットアップで複数のモデルを選べます。後から設定でモデルや SheetSage2 を追加できます。作曲欄の横のモデル名をクリックし、切り替え先を選んでサービスを再起動しても、説明、歌詞、シードは保持されます。コマンドラインで指定したモデルは画面から変更できません。
+デスクトップアプリでは、同じ画面で[楽曲・音声・効果音のモデル](docs/MODELS.md)を使えます。
 
 ### Flash の主な機能
 
 - 🎤 **1 つのプロンプトから曲全体を生成できます。** 曲の説明と任意の歌詞から、最大 10 分の 48 kHz ステレオで、30 言語の歌唱曲やインストゥルメンタルを生成します。
 - ⚡ **生成しながら聴けます。** RTX 5090 では 4.4 秒、M5 Max では 10.7 秒で最初のオーディオが出力されます。3 分 40 秒の曲が 55 秒で完成します。
 - 💻 **手元のハードウェアで動かせます。** Apple silicon、NVIDIA、AMD、Vulkan、CPU に対応し、メモリ 8 GB のノート PC 用 GPU でも動作します。
-- 🎼 **楽譜を自由に編集できます。** Flash は最初にメロディーとコードを ABC 記譜法で書き出し、編集した内容に沿って曲を生成できます。用意した曲のカバーも作れます。
+- 🎼 **楽譜を自由に編集できます。** Flash は最初にメロディーとコードを ABC 記譜法で書き出し、編集した内容に沿って曲を生成できます。用意した曲のカバーも作れます。歌声だけをオクターブ単位で移動したり、楽譜全体を移調したりできます。
+- 🎛️ **Plan · JSON** 音声を生成する前にプランを確認し、説明、言語、テンポ、調、拍子、長さを編集できます。生成設定は JSON で保存し、再利用できます。
 - 🧰 **1 つのプログラムであらゆる用途に対応します。** `acemusic` は、デスクトップアプリ、Web ページ、コマンドライン、HTTP API 付きのバックグラウンドサービス、エージェントスキルを兼ねています。
 
 <a id="install"></a>
@@ -58,11 +52,12 @@
 
 **アプリをダウンロードします。** [最新リリース](https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/latest) にインストーラーがあります。macOS 用は `.dmg`、Windows 用はセットアップ用の `.exe` または `.msi`、Linux 用は `.deb`、`.rpm`、`.AppImage` です。初回起動時に、GPU に合った構成を自動で選択し、モデルをダウンロードします。最新版を直接ダウンロード：[macOS（Apple シリコン）](https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/latest/download/ACE-Music-macOS-arm64.dmg) · [Windows](https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/latest/download/ACE-Music-Windows-x64-setup.exe) · [Linux AppImage](https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/latest/download/ACE-Music-Linux-x86_64.AppImage)。以降はアプリが自動でアップデートします。
 
-**macOS で「ACE Music」は壊れているため開けません、と表示される場合：** アプリはまだ Apple の署名を受けていません。アプリケーションフォルダに移動し、ターミナルで次のコマンドを実行してから、もう一度開いてください。
+**macOS で初めて開くとき**
 
-```sh
-xattr -cr "/Applications/ACE Music.app"
-```
+1. `.dmg` を開き、**ACE Music** を「アプリケーション」フォルダにドラッグして、そこから開きます。
+2. macOS がアプリを検証できないと表示されたら、入手元が信頼できることを確認してください。「システム設定」→「プライバシーとセキュリティ」で下にスクロールし、「このまま開く」をクリックします。macOS 14 では、Finder で **ACE Music** を右クリックして「開く」を選ぶこともできます。
+
+アプリが「壊れている」と表示された場合は、そのアプリを削除し、上記の公式リリースページから再度ダウンロードしてください。[Apple の説明](https://support.apple.com/ja-jp/102445)
 
 **ターミナルからもインストールできます。** 1 行のコマンドで、プログラム、Python 環境、GPU に合ったモデルをインストールします。
 
@@ -84,8 +79,6 @@ acemusic run "your description of the song" --lyrics-file lyrics.txt -o song.fla
 初回の実行でバックグラウンドサービスが起動します。http://127.0.0.1:23765 を開くと Web ページを利用できます。生成された部分から順に曲を再生し、楽譜を表示して、すべてのバージョンを保存します。
 
 📖 **[インストールガイド](docs/INSTALL.md)**：マシンごとの要件（ディスク容量は約 13 GB、GPU メモリは 8 GB 以上）、すべてのバックエンドと精度、ソースからのインストールを説明しています。
-
-Apple シリコンでは全モデルの元の重みを MLX で直接読み込みます。ストリーミングや端末別の設定、CLI の使い方は[モデルの導入](docs/INSTALL.md#モデル)をご覧ください。
 
 <a id="evaluation"></a>
 
@@ -179,6 +172,7 @@ Claude Code では、`/plugin marketplace add ACE-Music/ACE-Music-V1-Flash`、�
 | ドキュメント | 内容 |
 | --- | --- |
 | [インストールとモデル](docs/INSTALL.md) | 各種マシンと精度、8 GB モード、ソースからのインストール、モデルの保存先 |
+| [オプションの audio.cpp バックエンド](docs/AUDIOCPP.md) | 音楽、読み上げ、効果音用の GGUF モデルとバージョンの切り替え |
 | [Moore Threads GPU](docs/MUSA.md) | MUSA 環境を手動で準備する方法：PyTorch、vLLM、MATE、およびこのカードで使える精度 |
 | [コマンドライン](docs/CLI.md) と [コマンドリファレンス](skills/acemusic/references/cli.md) | タスク別の全コマンドと、すべてのオプション |
 | [アプリガイド](docs/APP.md) と [デスクトップクライアント](docs/desktop.md) | Web ページとデスクトップアプリでの曲の作成、編集、カバー、ライブラリ、設定 |
@@ -195,7 +189,7 @@ Claude Code では、`/plugin marketplace add ACE-Music/ACE-Music-V1-Flash`、�
 
 ## ライセンス
 
-このリポジトリのソースコードは [Apache License 2.0](../../../LICENSE) でライセンスされています。モデルの重みは [ACE Music v1 Flash Community License Agreement](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/blob/main/LICENSE) に基づいて公開されています。サードパーティのコンポーネントにはそれぞれのライセンスが適用され、[謝辞とサードパーティコード](docs/ACKNOWLEDGEMENTS.md) に一覧を掲載しています。
+このリポジトリのソースコードは [Apache License 2.0](../../../LICENSE) でライセンスされています。Flash の重みは [ACE Music v1 Flash Community License Agreement](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/blob/main/LICENSE) に基づいて公開されています。サードパーティのコンポーネントにはそれぞれのライセンスが適用され、[謝辞とサードパーティコード](docs/ACKNOWLEDGEMENTS.md) に一覧を掲載しています。 [モデルパッケージとライセンス](../../catalog/models.md)
 
 <a id="citation"></a>
 

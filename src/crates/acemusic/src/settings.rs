@@ -4,6 +4,14 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::{fs, io, path::PathBuf};
 
+/// A recipe is selected by local ID only. Never accept a path or executable from HTTP.
+pub fn valid_audiocpp_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 pub fn path() -> PathBuf {
     crate::address::config_dir().join("settings.json")
 }
@@ -24,7 +32,16 @@ pub fn read() -> Value {
 fn is_launch_field(name: &str) -> bool {
     matches!(
         name,
-        "mode" | "loop_depth" | "model" | "step_lm" | "step_dit" | "step_vae"
+        "mode"
+            | "loop_depth"
+            | "model"
+            | "audiocpp"
+            | "audiocpp_version"
+            | "step_lm"
+            | "step_dit"
+            | "step_vae"
+            | "lora"
+            | "lora_scale"
     )
 }
 
@@ -180,6 +197,7 @@ pub fn checked_launch(launch: &Value) -> Result<Value> {
             "model",
             &[
                 "flash",
+                "audiocpp",
                 crate::addons::STEP_MODEL,
                 "yue2",
                 crate::addons::STEP10_MODEL,
@@ -195,6 +213,39 @@ pub fn checked_launch(launch: &Value) -> Result<Value> {
             }
             checked.insert(key.into(), value.clone());
         }
+    }
+    if checked.get("model").and_then(Value::as_str) == Some("audiocpp") {
+        let id = fields
+            .get("audiocpp")
+            .and_then(Value::as_str)
+            .filter(|id| valid_audiocpp_id(id))
+            .context("Choose an installed audio.cpp model")?;
+        if fields.get("lora").is_some_and(|v| !v.is_null()) {
+            bail!("Select the recommended backend to use a LoRA");
+        }
+        checked.insert("audiocpp".into(), json!(id));
+        if let Some(version) = fields.get("audiocpp_version") {
+            if !version.as_str().is_some_and(valid_audiocpp_id) {
+                bail!("Invalid audio.cpp build ID");
+            }
+            checked.insert("audiocpp_version".into(), version.clone());
+        }
+    }
+    if let Some(path) = fields.get("lora").filter(|v| !v.is_null()) {
+        let path = path
+            .as_str()
+            .filter(|p| !p.trim().is_empty())
+            .context("Invalid LoRA path")?;
+        let scale = fields
+            .get("lora_scale")
+            .unwrap_or(&Value::from(1))
+            .as_f64()
+            .filter(|n| *n > 0.0 && *n <= 2.0)
+            .context("LoRA strength must be above 0 and at most 2")?;
+        checked.insert("lora".into(), path.into());
+        checked.insert("lora_scale".into(), scale.into());
+    } else if fields.contains_key("lora_scale") {
+        bail!("LoRA strength requires a path");
     }
     if mode != "manual" {
         return Ok(Value::Object(checked));

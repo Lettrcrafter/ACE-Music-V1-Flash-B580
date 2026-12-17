@@ -161,6 +161,18 @@ summary::-webkit-details-marker { display:none }
 #generation-model::after { content:""; width:5px; height:5px; flex:none; border:solid var(--dim);
   border-width:0 1.5px 1.5px 0; transform:translateY(-1px) rotate(45deg) }
 #generation-model[aria-expanded=true]::after { transform:translateY(1px) rotate(225deg) }
+#lora-open { max-width:150px; padding:0 10px; height:28px; font-size:12px; overflow:hidden; text-overflow:ellipsis }
+#lora-open.active,.song-source[data-lora]::after { color:#bad0ff; background:#1b2847 }
+.song-source[data-lora]::after { content:"LoRA"; padding:1px 6px; border-radius:6px; font-size:11px }
+#lora-dialog { width:min(28rem,92vw); padding:22px; border:1px solid var(--line); border-radius:var(--r-panel);
+  background:var(--surface); color:var(--text); overflow-wrap:anywhere }
+#lora-dialog::backdrop { background:rgb(0 0 0 / .72) }
+#lora-form { display:grid; gap:15px; grid-template-columns:minmax(0,1fr) }
+#lora-form .section-head { margin:0; flex-wrap:wrap }
+#lora-form label:last-of-type { display:flex; align-items:center; justify-content:space-between }
+#lora-form #lora-scale { width:90px }
+.lora-actions { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:8px }
+#lora-remove { margin-inline-end:auto }
 #model-switcher { margin:-6px 0 18px }
 #installed-models { display:grid; gap:4px; max-height:224px; overflow:auto; border-radius:14px }
 #installed-models button { display:flex; align-items:center; gap:10px; padding:7px 12px 7px 8px;
@@ -232,6 +244,12 @@ form { display:grid; gap:18px }
 .advanced summary,.fold > summary { cursor:pointer; color:var(--dim); font-size:13px }
 .advanced > summary:hover { color:var(--text) }
 .advanced .fields { margin-top:12px }
+#plan-fields:not([hidden]) { display:grid; gap:12px; margin-top:12px }
+#plan-fields .hint { margin:0 }
+#plan-fields .switch { white-space:normal; justify-content:space-between }
+#input-files { gap:4px }
+#input-files .quiet { height:auto; padding:4px 0; font-size:12px; white-space:normal }
+#plan-editor:has([name=plan_caption]:not(:placeholder-shown)) summary { color:var(--text) }
 /* Groups in the advanced settings: a quiet heading under a hairline. */
 .advanced .group { display:flex; align-items:center; gap:8px; margin-top:20px; padding-top:16px; border-top:1px solid var(--line); color:var(--dim); font-size:12px; font-weight:600 }
 .advanced .group .quiet { margin-left:auto; height:26px }
@@ -330,6 +348,10 @@ form { display:grid; gap:18px }
 .cover-button { height:auto; padding:0; background:transparent; border-radius:var(--r-card); line-height:0 }
 #song-cover { width:112px; height:112px; border-radius:var(--r-card); object-fit:cover; background:#000 }
 #frontier { font-size:12px }
+.listening-tools { display:flex; flex-wrap:wrap; align-items:baseline; gap:6px 14px }
+#native-player { font-size:12px; color:var(--dim); min-width:0; max-width:100% }
+#native-player summary { cursor:pointer }
+#native-audio { display:block; margin-top:8px; width: min(300px, 100%) }
 .song-name { display:grid; gap:6px; min-width:0 }
 #song-title { height:auto; background:transparent; border-color:transparent; padding:2px 8px; margin-left:-8px; font-size:20px; font-weight:700; border-radius:10px }
 #song-title:hover,#song-title:focus { background:#000; border-color:var(--line) }
@@ -396,6 +418,15 @@ button svg { pointer-events:none }
 .song-rate { display:flex; gap:2px; padding-right:8px }
 .song-rate .rate { width:30px; height:30px; background:transparent }
 .song-rate .rate:not(:disabled):hover { background:var(--hover) }
+/* Delete sits with the ratings. It shows on the row under the pointer, the focused row and
+   the current song; touch screens always show it. */
+.song-rate .row-delete { opacity:0 }
+.song:hover .row-delete,.song:focus-within .row-delete,.song:has([aria-current=true]) .row-delete { opacity:1 }
+.song-rate .row-delete:not(:disabled):hover { color:var(--alarm) }
+@media (hover:none) {
+  .song-rate .row-delete { opacity:1 }
+  #history-list .cover-play:not([data-playing=true]) .play-mark { opacity:1; background:rgba(0,0,0,.26) }
+}
 /* Covers: a grid of large covers with the title under each. */
 #history-list[data-view=grid] { grid-template-columns:repeat(auto-fill,minmax(150px,1fr)); gap:14px 12px }
 #history-list[data-view=grid] .day { grid-column:1/-1; padding-bottom:0 }
@@ -410,11 +441,14 @@ button svg { pointer-events:none }
 .history-actions button { height:auto; min-height:var(--h-tool); padding:7px 14px; white-space:normal; text-align:start }
 
 /* Player bar: the song on the left, transport over the waveform in the middle, actions on the right */
-.playbar { position:relative; --pulse:0; --glow:255 255 255;
+.playbar { position:relative; --glow:255 255 255;
   display:grid; grid-template-columns:minmax(224px,1fr) minmax(0,880px) minmax(224px,1fr); align-items:center; gap:28px; padding:14px 28px 16px }
-/* A soft light behind the transport that swells with the bass of what is playing. */
-.playbar::before { content:""; position:absolute; left:50%; top:50%; width:min(1100px,62%); height:70%; transform:translate(-50%,-50%) scaleX(calc(.9 + .15 * var(--pulse)));
-  background:radial-gradient(closest-side,rgb(var(--glow) / calc(.04 + .24 * var(--pulse))),transparent); pointer-events:none }
+/* A soft light behind the transport while a song plays. It is painted once and only fades:
+   following the music frame by frame repainted the whole bar at the display's refresh rate,
+   which kept the browser busy on the GPU for as long as anything played. */
+.playbar::before { content:""; position:absolute; left:50%; top:50%; width:min(1100px,62%); height:70%; transform:translate(-50%,-50%);
+  background:radial-gradient(closest-side,rgb(var(--glow) / .16),transparent); pointer-events:none; opacity:.25; transition:opacity .6s }
+html:not(.reduce-motion) .playbar[data-playing=true]::before { opacity:1 }
 .playbar > * { position:relative }
 .bar-song { display:flex; align-items:center; gap:16px; min-width:0 }
 #bar-cover { width:64px; height:64px; border-radius:14px; object-fit:cover }
@@ -475,7 +509,10 @@ button svg { pointer-events:none }
 }
 /* One column: phones and narrow windows. */
 @media (max-width:860px) {
-  .top { flex-wrap:wrap; gap:10px 14px; padding:12px 14px 4px }
+  .top { position:relative; flex-wrap:wrap; gap:10px 14px; padding:12px 14px 4px }
+  .top-right { flex-wrap:wrap; max-width:100% }
+  .top .model { position:static }
+  .model-menu { inset-inline:14px auto; max-width:calc(100% - 28px) }
   .model-parts { display:none }
   .shell { grid-template-columns:minmax(0,1fr); gap:10px; padding:8px }
   .shell > section { padding:20px 18px; border-radius:24px }
@@ -498,6 +535,8 @@ button svg { pointer-events:none }
 }
 @media (max-width:430px) {
   .shell > section { padding:18px 14px }
+  .stage { grid-template-columns:minmax(0,1fr) }
+  #metadata { grid-template-columns:repeat(auto-fit,minmax(78px,1fr)) }
   .history .section-head { display:grid; grid-template-columns:minmax(0,1fr) auto auto }
   .history .section-head select { grid-column:1/3; width:100%; max-width:none }
   #upload-song { grid-column:2/4 }
@@ -509,7 +548,8 @@ button svg { pointer-events:none }
   .count .step { width:26px }
   #generation-progress { gap:6px }
   .segment span { padding:6px 10px }
-  .song-rate { display:none }
+  .song-rate .rate:not(.row-delete) { display:none }
+  .song-rate .row-delete { opacity:1 }
   .bar-buttons #previous { display:none }
 }
 @media (max-width:370px) {
@@ -613,6 +653,9 @@ body.score-expanded { overflow:hidden }
 .reference[data-over=true] { border-color:var(--signal); background:#0a1230 }
 .reference .hint { order:3; grid-column:1/-1; margin:0 0 4px }
 .reference .hint:empty { display:none }
+.reference-voice { order:4; grid-column:1/-1; display:flex; align-items:center; gap:10px; margin:2px 0 6px; color:var(--dim); font-size:12.5px }
+.reference-voice[hidden] { display:none }
+.reference-voice select { flex:1; min-width:0 }
 #history-list li.song[draggable=true] { cursor:grab }
 #cover-install { width:min(560px,calc(100vw - 32px)); max-height:calc(100vh - 48px); overflow:auto; padding:0; border:0; border-radius:var(--r-panel); background:var(--surface); color:var(--text) }
 #cover-install::backdrop { background:rgba(0,0,0,.7) }
@@ -817,7 +860,7 @@ body.score-expanded { overflow:hidden }
 [dir="rtl"] :is(.track, #seek-score, #timeline, pre, code) { direction:ltr }
 #launch-flash, #launch-step { display:grid; gap:12px; min-width:0 }
 #step-install { white-space:normal; overflow-wrap:anywhere; user-select:text }
-#flash-sampling { min-width:0; margin:0; padding:0; border:0 }
+#plan-fields, #flash-sampling { min-width:0; margin:0; padding:0; border:0 }
 
 /* Pair the four ACE-Step recipe fields below the selected model. */
 #launch-step {
@@ -832,3 +875,61 @@ body.score-expanded { overflow:hidden }
   #launch-step { grid-template-columns: 1fr }
 }
 .song-title, .song-caption, #song-caption, #song-lyrics { unicode-bidi:plaintext }
+
+/* Keep optional backends in Settings. The composer groups installed tasks. */
+#audio-engine { margin-block:10px 16px }
+#audio-engine summary { padding-block:5px }
+#audio-engine select, #audio-task-fields :is(input,select) { max-width:100% }
+#audio-builds label { margin-block:8px }
+#audio-guide { color:var(--dim); text-decoration:underline }
+#installed-models h4 { margin:8px 0 2px; font-size:12px; color:var(--dim) }
+#audio-task-fields { grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px }
+#audio-task-fields label { min-width:0 }
+
+/* The library and player stay in place while the writer changes tasks. */
+#create-tasks {
+  display:grid;
+  grid-template-columns:repeat(3,minmax(0,1fr));
+  margin:-8px 0 16px;
+  border-bottom:1px solid var(--line);
+}
+#create-tasks button {
+  min-height:44px;
+  padding:0 6px 5px;
+  background:none;
+  border-radius:0;
+  color:#aaaab1;
+  font-size:15px;
+  font-weight:500;
+  border-bottom:2px solid transparent;
+  overflow:hidden;
+  text-overflow:ellipsis;
+}
+#create-tasks button:is(:hover,[aria-pressed=true]) { color:var(--text) }
+#create-tasks button[aria-pressed=true] { border-color:currentColor }
+#compose-title { position:absolute; width:1px; height:1px; clip-path:inset(50%); overflow:hidden }
+#engine-source { font-size:13px; color:#b6b6bb; font-weight:600 }
+#compose-tools { flex-wrap:wrap; row-gap:6px }
+#compose-tools .compose-heading { gap:8px }
+#compose-tools #generation-model { max-width:100%; overflow-wrap:anywhere; white-space:normal; text-align:start; padding-block:5px }
+#task-preview { display:grid; gap:16px }
+#installed-models button { overflow-wrap:anywhere }
+#add-task-model { color:#b5c6ff; margin-top:8px; padding:0 4px; font-weight:500 }
+#add-task-model::before { content:"＋"; margin-inline-end:6px }
+#task-preview > label, #form:not([data-task=music]) > label:has(textarea) {
+  display:flex; flex-direction:column; gap:10px;
+  padding:16px 18px; border:1px solid #29292d; border-radius:var(--r-card);
+  background:#1b1b1e;
+}
+#task-preview > label:focus-within, #form:not([data-task=music]) > label:has(textarea:focus) { border-color:#6485ff }
+#task-preview label > span, #form:not([data-task=music]) > label:has(textarea) > span { color:var(--text); font-size:15px; font-weight:600 }
+#task-preview textarea, #form:not([data-task=music]) > label textarea {
+  border:none; border-radius:0; outline:none; padding:0; box-shadow:none; background:transparent; min-height:140px;
+}
+#form[data-task=tts] textarea[name=caption] { min-height:190px }
+#audio-task-fields label:has(input[type=text]) { grid-column:1/-1 }
+
+#model-terms { font-size:12px; margin-block:4px 8px }
+#model-license-links a { margin-inline-start:8px; color:inherit; text-decoration:underline; text-underline-offset:3px }
+#model-license-links a:hover { color:var(--text) }
+html.reduce-motion * { scroll-behavior:auto !important; animation:none !important; transition:none !important }

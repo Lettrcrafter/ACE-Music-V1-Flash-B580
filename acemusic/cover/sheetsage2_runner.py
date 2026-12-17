@@ -32,6 +32,15 @@ def device_name(torch):
     return "cpu"
 
 
+def release_mps_cache(torch, event):
+    """Release unused Metal buffers when SheetSage2 reports decoding progress."""
+    if event.get("stage") == "decoding":
+        # BART grows its key/value tensors on every step. On MPS the discarded
+        # sizes accumulate in the allocator even though live tensors stay small.
+        torch.mps.synchronize()
+        torch.mps.empty_cache()
+
+
 def enable_musa():
     """Load Moore Threads' compatibility layer before torch, when it is installed.
 
@@ -46,6 +55,7 @@ def enable_musa():
         return
     try:
         import torch_musa  # noqa: F401
+
         os.environ.setdefault("TORCHADA_FORCE_CUDA_AVAILABLE", "1")
         import torchada  # noqa: F401
     except Exception:
@@ -110,6 +120,8 @@ def main():
         loaded = time.perf_counter()
         source = str(args.audio)
         kwargs = {}
+        if device == "mps":
+            kwargs["progress"] = lambda event: release_mps_cache(torch, event)
         duration = None
         if not (shutil.which("ffmpeg") and shutil.which("ffprobe")) and (args.root / "ready").is_file():
             # Flash sends FLAC. The official waveform API also works in GUI

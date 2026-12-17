@@ -11,6 +11,7 @@
 - [첫 곡을 만들기 전에](#before-the-first-song)
 - [곡 만들기](#make-a-song)
 - [가사, 길이, 시드](#lyrics-length-and-seed)
+- [계획 편집](#edit-the-plan)
 - [예시와 저장한 프롬프트](#examples-and-saved-prompts)
 - [라이브러리](#the-library)
 - [오디오 저장](#save-audio)
@@ -90,6 +91,28 @@ Coffee steam and an open door
 [Chorus]
 Stay a little longer
 ```
+
+<a id="edit-the-plan"></a>
+
+## 계획 편집
+
+모델은 음악을 만들기 전에 계획을 씁니다. 계획에는 설명, 템포, 키, 박자, 길이, 언어가 들어갑니다. 음악 토큰과 DiT가 계획을 따르므로, 프롬프트를 바꾸지 않고 계획만 편집해도 곡이 달라집니다.
+
+```sh
+acemusic plan "warm R&B, female vocal" --lyrics-file words.txt --seed 42 -o song.plan.yaml
+# edit song.plan.yaml, then
+acemusic run "warm R&B, female vocal" --lyrics-file words.txt --seed 42 --plan song.plan.yaml -o song.flac
+```
+
+| 옵션 | 의미 |
+| --- | --- |
+| `acemusic plan … -o FILE` | 계획만 씁니다. 한 줄에 `항목: 값`을 하나씩 씁니다. 오디오가 없는 라이브러리 항목이 하나 추가됩니다. `--score`나 `--cover`를 함께 쓰면 그 악보도 읽습니다. |
+| `acemusic plan --from ID` | 이미 만든 곡의 계획을 씁니다. 아무것도 생성하지 않습니다. |
+| `--plan FILE` | 파일에 있는 항목을 고정합니다. 모델이 고르게 하려면 그 줄을 지우세요. `#`로 시작하는 줄은 주석입니다. `--duration`을 함께 주면 파일의 값보다 우선합니다. |
+| `--plan-caption TEXT`, `--plan-caption-file FILE` | 계획의 설명만 바꿉니다. 설명을 담고 있는 `--plan`과는 함께 쓸 수 없습니다. |
+| `--plan-caption-prompt` | 계획 다음의 악보와 음악 단계에서도 `run`에 준 설명 대신 편집한 설명을 읽습니다. 기본값은 꺼짐입니다. |
+
+항목은 `bpm`, `caption`, `duration`, `keyscale`(`B♭ minor`나 `F# major` 형식), `language`(`en` 같은 코드 하나), `timesignature`(`4` 같은 마디당 박 수)입니다. 설명이 너무 길면 DiT의 512토큰 텍스트 입력에서 템포, 키, 길이가 잘릴 수 있으니 몇 문장으로 줄이세요.
 
 <a id="examples-and-saved-prompts"></a>
 

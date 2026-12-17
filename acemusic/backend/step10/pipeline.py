@@ -137,6 +137,9 @@ class Step10Pipeline(WholeSong):
             .eval()
             .to(self.device)
         )
+        from ...lora import merge_torch
+
+        merge_torch(MODEL, self.dit)
         if self.lyrics.get_vocab_size() != self.dit.lyric_embs.num_embeddings:
             raise ValueError("ACE-Step 1.0 lyrics vocabulary does not match the DiT checkpoint")
         # The codec is small enough for float32, including on CPU.

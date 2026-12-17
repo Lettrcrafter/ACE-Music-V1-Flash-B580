@@ -140,9 +140,19 @@ def load_lm(path, device_name):
 
 def load_vllm(path, context, **options):
     """A single causal request, with no Flash loop or CFG branch."""
+    import os
+
+    os.environ.setdefault("VLLM_USE_V2_MODEL_RUNNER", "1")
     from vllm import LLM
 
-    return LLM(model=str(path), skip_tokenizer_init=True, max_model_len=context, max_num_seqs=1, **options)
+    return LLM(
+        model=str(path),
+        skip_tokenizer_init=True,
+        max_model_len=context,
+        max_num_seqs=1,
+        logits_processors=[f"{__package__}.vocab:AudioCodebook"],
+        **options,
+    )
 
 
 def stream_vllm(engine, prompt, params, streamer, cancelled=None):
@@ -171,7 +181,8 @@ def stream_vllm(engine, prompt, params, streamer, cancelled=None):
         return tokens
     finally:
         if engine.has_unfinished_requests():
-            engine.abort_request(request_id)
+            # vLLM iterates request IDs. A bare string would cancel one character at a time.
+            engine.abort_request([request_id])
 
 
 def sample(args, prompt, allowed, count, *, model=None, streamer=None, cancelled=None):
@@ -192,7 +203,9 @@ def sample(args, prompt, allowed, count, *, model=None, streamer=None, cancelled
             model = load_vllm(args.lm, len(prompt) + count)
         params = SamplingParams(
             **dict(settings, top_k=settings["top_k"] or -1),
-            allowed_token_ids=list(allowed),
+            # The runner limits explicit lists to 1,024 IDs. All 64,000
+            # audio codes are contiguous, so send the half-open range.
+            extra_args={"ace_audio_range": [allowed.start, allowed.stop]},
             seed=args.seed,
             max_tokens=count,
             detokenize=False,

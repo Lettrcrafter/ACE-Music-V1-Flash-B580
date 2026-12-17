@@ -165,6 +165,7 @@ pub enum Profile {
     /// Same installation as Flash on Apple silicon, with explicit package checks.
     Mlx,
     Flash,
+    AudioCpp,
     Yue2,
     Step10,
     Step15,
@@ -185,9 +186,32 @@ fn external_python() -> Option<PathBuf> {
         .or_else(checkout_venv_python)
 }
 
+/// A wheel-installed CLI may have an interpreter beside it, but a native
+/// archive in ~/.local/bin may also sit next to an unrelated Python.
+/// Probe only this implicit candidate; explicit developer interpreters retain
+/// their existing semantics.
+fn wheel_python_at(executable: &Path) -> Option<PathBuf> {
+    let python = environment_python(executable.parent()?)?;
+    let mut check = Command::new(&python);
+    isolate(&mut check);
+    quiet_console(&mut check);
+    // Do not import the engine or initialize an accelerator to discover a wheel.
+    let code = "from importlib.util import find_spec\n\
+                from importlib.metadata import version\n\
+                import sys\n\
+                sys.exit(0 if find_spec('acemusic.engine') is not None and \
+                version('acemusic') == sys.argv[1] else 1)";
+    check
+        .args(["-I", "-c", code, env!("CARGO_PKG_VERSION")])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|_| python)
+}
+
 fn wheel_python() -> Option<PathBuf> {
     let exe = fs::canonicalize(env::current_exe().ok()?).ok()?;
-    environment_python(exe.parent()?)
+    wheel_python_at(&exe)
 }
 
 impl Profile {
@@ -215,6 +239,7 @@ impl Profile {
         match self {
             Self::Mlx => "mlx",
             Self::Flash => "flash",
+            Self::AudioCpp => "audiocpp",
             Self::Yue2 => "yue2",
             Self::Step10 => "step10",
             Self::Step15 => "step15",
@@ -270,7 +295,7 @@ impl Profile {
             self.managed(),
             activated_checkout_python(),
         )
-        .or_else(wheel_python)
+        .or_else(|| wheel_python().filter(|python| self.has_packages(python)))
     }
 
     pub fn available(self) -> bool {
@@ -287,6 +312,7 @@ impl Profile {
             Self::Step15Vllm => &["step15", "vllm"],
             // Flash uses the platform defaults resolved during installation.
             Self::Flash => &[],
+            Self::AudioCpp => &["audiocpp"],
         }
     }
 
@@ -350,8 +376,30 @@ pub struct Launch {
     pub executor: Profile,
 }
 
+/// Explicit native selections override a remembered audio.cpp recipe.
+pub fn uses_audiocpp(options: &serde_json::Value, saved: &serde_json::Value) -> bool {
+    options["audiocpp"].is_string()
+        || (saved["model"] == "audiocpp"
+            && [
+                "model",
+                "commands",
+                "step-lm",
+                "step-dit",
+                "step-vae",
+                "backend",
+                "lm-backend",
+            ]
+            .iter()
+            .all(|name| options[*name].is_null()))
+}
+
 impl Launch {
     pub fn resolve(options: &serde_json::Value, saved: &serde_json::Value) -> Self {
+        if uses_audiocpp(options, saved) {
+            return Self {
+                executor: Profile::AudioCpp,
+            };
+        }
         let flash = options["commands"].is_string();
         let step = options["step-lm"].is_string()
             || options["step-dit"].is_string()
@@ -598,7 +646,12 @@ pub(crate) fn find_uv(root: &Path, progress: &mut impl FnMut(&str)) -> Result<Pa
     progress("Installing uv for ACE Music (shell configuration stays unchanged)…");
     let extension = if cfg!(windows) { "ps1" } else { "sh" };
     let url = format!("https://astral.sh/uv/{UV_VERSION}/install.{extension}");
-    let script = ureq::get(&url)
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .proxy(crate::fetch::proxy())
+        .build()
+        .into();
+    let script = agent
+        .get(&url)
         .call()
         .context("Could not download the official uv installer")?
         .body_mut()
@@ -621,6 +674,8 @@ pub(crate) fn find_uv(root: &Path, progress: &mut impl FnMut(&str)) -> Result<Pa
     command
         .arg(&installer)
         .env("UV_UNMANAGED_INSTALL", root.join("tools"));
+    #[cfg(target_os = "macos")]
+    crate::fetch::mac_proxy::installer(&mut command);
     run(&mut command, progress)?;
     fs::remove_file(installer)?;
     if !uv_compatible(&private) {
@@ -782,10 +837,13 @@ fn ensure_profile(profile: Profile, mut progress: impl FnMut(&str)) -> Result<Pa
     let base = profile.base(&root);
     let platform = extras(env::consts::OS, env::consts::ARCH)?;
     let hardware = crate::hardware::detect();
-    refuse_musa(hardware.musa().map(|gpu| gpu.name.as_str()))?;
     let vendor = hardware.gpu().map(|gpu| gpu.vendor);
-    refuse_cuda_for_amd(env::consts::OS, vendor)?;
-    let rocm = rocm_setup(env::consts::OS, vendor);
+    // audio.cpp owns GPU dependencies. Its Python extra supplies speech dictionaries.
+    if profile != Profile::AudioCpp {
+        refuse_musa(hardware.musa().map(|gpu| gpu.name.as_str()))?;
+        refuse_cuda_for_amd(env::consts::OS, vendor)?;
+    }
+    let rocm = profile != Profile::AudioCpp && rocm_setup(env::consts::OS, vendor);
     if profile == Profile::Step15Vllm && cfg!(target_os = "macos") {
         bail!("ACE-Step vLLM requires a supported GPU. Use Transformers on Apple silicon.");
     }
@@ -796,7 +854,7 @@ fn ensure_profile(profile: Profile, mut progress: impl FnMut(&str)) -> Result<Pa
     };
     // The Windows and Linux environment is the CUDA one: several GB that only an NVIDIA
     // GPU can use. Check before downloading it on an AMD or GPU-less machine.
-    if !cfg!(target_os = "macos") && hardware.gpus.is_empty() {
+    if profile != Profile::AudioCpp && !cfg!(target_os = "macos") && hardware.gpus.is_empty() {
         let looked = if cfg!(windows) {
             "nvidia-smi did not answer and no AMD adapter is among the display adapters"
         } else {
@@ -904,6 +962,8 @@ fn ensure_profile(profile: Profile, mut progress: impl FnMut(&str)) -> Result<Pa
     let mut sync = Command::new(uv);
     isolate(&mut sync);
     managed_python(&mut sync);
+    #[cfg(target_os = "macos")]
+    crate::fetch::mac_proxy::installer(&mut sync);
     sync.current_dir(&project)
         .args([
             "sync",
@@ -1271,6 +1331,33 @@ mod tests {
         );
         assert_eq!(choose_python(None, None, Some(conda.clone())), Some(conda));
         assert_eq!(choose_python(None, None, None), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sibling_python_requires_a_matching_acemusic_wheel() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = env::temp_dir().join(format!("acemusic-wheel-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let exe = root.join("acemusic");
+        let python = root.join("python");
+        assert_eq!(wheel_python_at(&exe), None);
+        // An unrelated interpreter must not suppress managed setup.
+        fs::write(&python, "#!/bin/sh\nexit 1\n").unwrap();
+        fs::set_permissions(&python, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(wheel_python_at(&exe), None);
+        // A matching wheel remains supported. Check the actual probe arguments.
+        fs::write(
+            &python,
+            format!(
+                "#!/bin/sh\n[ \"$1\" = -I ] && [ \"$2\" = -c ] && \
+                 [ \"$4\" = '{}' ] && case \"$3\" in *acemusic.engine*) exit 0;; esac\nexit 1\n",
+                env!("CARGO_PKG_VERSION")
+            ),
+        )
+        .unwrap();
+        assert_eq!(wheel_python_at(&exe), Some(python));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

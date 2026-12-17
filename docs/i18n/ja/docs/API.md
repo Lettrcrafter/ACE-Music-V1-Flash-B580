@@ -211,6 +211,8 @@ curl -s -X POST $ACE/api/sessions -d '{
 | `abc` | ブール値 | `true` にすると、音楽の生成前に楽譜を生成します。 |
 | `music` | ブール値 | `false` にすると、楽譜のみを生成し、オーディオは生成しません。 |
 | `score` | テキスト | 新たに楽譜を生成する代わりに、生成の基にする ABC 楽譜を指定します。そのテンポ、調、拍子が計画に反映されます。 |
+| `score_octaves` | -2〜2 | `score` のボーカル声部をオクターブ単位で移動してから生成します。別の声でカバーするときに使います。`1` で男性の曲を女性が、`-1` でその逆を歌います。曲には移動後の楽譜が保存されます。 |
+| `score_semitones` | -12〜12 | `score` 全体を半音単位で移調してから生成します。調号、すべての音符、コード名が一緒に移動します。男性の曲を女性が歌うときは、4 度か 5 度上げる（5 か 7）ことがよくあります。 |
 | `bpm`, `keyscale`, `timesignature` | 数値、テキスト、数値 | 計画のテンポ、調（`"B♭ major"`）、1 小節あたりの拍数を上書きします。 |
 | `streaming` | ブール値 | Flash の既定は `true` です。ACE-Step 1.5 では `true` でストリーミングを有効にできます。YuE2 と ACE-Step 1.0 は一括生成のみです。 |
 | `batch` | 整数 | 生成を開始する曲数です。シードは `seed`、`seed + 1`、…となります。 |
@@ -485,12 +487,12 @@ curl -s -X POST $ACE/api/library/upload -H 'X-Filename: original.flac' --data-bi
 新しい ACE Music が公開されているかどうか。`GET` はネットワークにアクセスせず、わかっていることを返します。
 
 ```json
-{"current": "0.1.0", "auto": true, "skipped": null, "checked": true,
+{"current": "0.1.0", "auto": true, "auto_download": false, "skipped": null, "checked": true,
  "latest": "0.2.0", "available": true, "notes": null,
  "url": "https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/tag/v0.2.0", "error": null}
 ```
 
-このサービスがまだ問い合わせていないとき `checked` は false です。`latest`、`available`、`notes`、`url`、`error` は問い合わせの結果とともに返ります。`POST` は `auto`（起動時の確認。`settings.json` の `check_updates`）と `skip`（再表示しないバージョン、または `null`。`skipped_update`）を保存し、`"check": true` を付けるとすぐに問い合わせます。Release の `latest.json`、それがない Release では GitHub の latest-release API を読みます。リクエストにはコンピューターの情報は含まれません。`ACEMUSIC_UPDATE_URL` でテストやミラー用の別のマニフェストを指定できます。
+このサービスがまだ問い合わせていないとき `checked` は false です。`latest`、`available`、`notes`、`url`、`error` は問い合わせの結果とともに返ります。`POST` は `auto`（起動時の確認。`settings.json` の `check_updates`）、`auto_download`（デスクトップクライアントが見つけたリリースを自分でダウンロードする。`auto_download_updates`、既定はオフ）と `skip`（再表示しないバージョン、または `null`。`skipped_update`）を保存し、`"check": true` を付けるとすぐに問い合わせます。Release の `latest.json`、それがない Release では GitHub の latest-release API を読みます。リクエストにはコンピューターの情報は含まれません。`ACEMUSIC_UPDATE_URL` でテストやミラー用の別のマニフェストを指定できます。
 
 <a id="performance-profile"></a>
 

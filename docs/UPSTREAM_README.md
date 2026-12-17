@@ -15,7 +15,7 @@ English · [简体中文](docs/i18n/zh/README.md) · [日本語](docs/i18n/ja/RE
 **ACE Music v1 Flash** is the edition of ACE Music v1 trained specifically for local inference; ACE Music v1 is ranked first on [AA](https://artificialanalysis.ai/music/leaderboard/vocals). Flash combines fast inference with the highest scores for song quality and prompt adherence among the open-weight models we compared on [WSB](https://huggingface.co/datasets/m-a-p/WildSongBench) and [ASB](docs/RESULTS.md#ace-song-bench-asb). It is built on [Qwen3.5 2B](https://huggingface.co/Qwen/Qwen3.5-2B-Base) modified into a [**looped transformer**](https://arxiv.org/abs/2610.23036), and it streams whole songs on your own machine faster than they play. Open source, free, local first. If you would rather not install anything, try it online at [acemusic.ai](https://acemusic.ai/acemusic-v1-flash/).
 
 <p align="center">
-  <a href="#models"><b>Models</b></a> ·
+  <a href="docs/MODELS.md"><b>Models</b></a> ·
   <a href="#install"><b>Install</b></a> ·
   <a href="#evaluation"><b>Evaluation</b></a> ·
   <a href="#architecture"><b>Architecture</b></a> ·
@@ -28,39 +28,34 @@ English · [简体中文](docs/i18n/zh/README.md) · [日本語](docs/i18n/ja/RE
 </p>
 
 <p align="center">
-  <img src="docs/images/app-page.gif" alt="Switch between installed models in Compose, configure ACE-Step 1.5 in Settings and see which model made each song." width="100%">
+  <img src="docs/images/app-page.gif" alt="Make a song with Flash, adjust the tempo, view the score and save an MP3" width="100%">
 </p>
+
+<p align="center"><a href="docs/APP.md#make-a-song">Flash walkthrough</a> · <a href="docs/APP.md#the-score">Edit the score</a> · <a href="docs/APP.md#cover-a-song">Cover a song</a></p>
 
 <a id="models"></a>
 
-### Choose a model
-
-| Model | When to use it |
-| --- | --- |
-| **Flash** | The default for a wide range of genres, detailed prompts and experimental sounds. Listen as Flash generates. |
-| **YuE2** | Try Mandarin pop with melody and chords, melody alone or no ABC score. |
-| **ACE-Step 1.5** | For covers or new arrangements. Start with the 4B LM and XL SFT, or choose Turbo for fewer steps. |
-| **ACE-Step 1.0** | Generate directly from tags and lyrics, without a music language model. |
-
-Select one or more models in **Setup**. Use **Settings** to add models or SheetSage2 later. To switch, click the model next to **Compose** and confirm the service restart. Your description, lyrics and seed stay in place. A model pinned on the command line stays locked.
+The desktop app supports [audio models for songs, speech and sound effects](docs/MODELS.md) in one workspace.
 
 ### What Flash can do
 
 - 🎤 **A whole song from one prompt.** Up to 10 minutes of 48 kHz stereo, sung in 30 languages or instrumental, from a description and optional lyrics.
 - ⚡ **You hear it while it is written.** First audio after 4.4 s on an RTX 5090 and 10.7 s on an M5 Max; a 3 min 40 s song is finished in 55 s.
 - 💻 **Your hardware is enough.** Apple silicon, NVIDIA, AMD, Vulkan or CPU, down to an 8 GB laptop GPU.
-- 🎼 **The score is yours to edit.** Flash can write melody and chords in ABC notation first, follow your changes, and cover a song you give it.
+- 🎼 **The score is yours to edit.** Flash can write melody and chords in ABC notation first, follow your changes, and cover a song you give it. Move the vocal by an octave or transpose the whole score for a different voice.
+- 🎛️ **Plan · JSON** Preview a Flash plan before making audio. Edit the description, language, tempo, key, meter and duration. Save the inputs as JSON to reuse them later.
 - 🧰 **One program for every use.** `acemusic` is a desktop app, a web page, a command line, a background service with an HTTP API, and an agent skill.
 
 ## Install
 
 **Download the app.** The [latest release](https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/latest) has installers: `.dmg` for macOS, setup `.exe` or `.msi` for Windows, `.deb`, `.rpm` or `.AppImage` for Linux. The first launch picks the configuration for your GPU and downloads the models. Direct downloads of the newest version: [macOS (Apple silicon)](https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/latest/download/ACE-Music-macOS-arm64.dmg) · [Windows](https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/latest/download/ACE-Music-Windows-x64-setup.exe) · [Linux AppImage](https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/latest/download/ACE-Music-Linux-x86_64.AppImage). The app then updates itself.
 
-**macOS says "ACE Music" is damaged and can't be opened?** The app is not signed by Apple yet. Move it to Applications, run this in Terminal, then open it again:
+**First launch on macOS**
 
-```sh
-xattr -cr "/Applications/ACE Music.app"
-```
+1. Open the `.dmg`, drag **ACE Music** to **Applications**, then open it from there.
+2. If macOS can’t verify the app and you trust the download, go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway**. On macOS 14, you can also right-click **ACE Music** in Finder and choose **Open**.
+
+If macOS says the app is **damaged**, delete that copy and download it again from the official release above. [Apple’s guide](https://support.apple.com/en-us/102445)
 
 **Or install from a terminal.** One line installs the program, its Python environment and the models for your GPU:
 
@@ -84,8 +79,6 @@ The first run starts a background service. Open http://127.0.0.1:23765 for the p
 📖 **[Install guide](docs/INSTALL.md)**: what each machine needs (about 13 GB of disk, from 8 GB of GPU memory), every backend and precision, and installing from source.
 
 In **Prompts**, filter examples by source, language or style. Selecting an example changes the description and lyrics only. The volume control in the play bar adjusts playback without changing exported audio.
-
-Apple silicon runs all four families on MLX with the original weights. See [models and backends](docs/INSTALL.md#models) for streaming, hardware and CLI options.
 
 ## Evaluation
 
@@ -172,6 +165,7 @@ In Claude Code: `/plugin marketplace add ACE-Music/ACE-Music-V1-Flash`, then `/p
 | Document | What it covers |
 | --- | --- |
 | [Install and models](docs/INSTALL.md) | every machine and precision, the 8 GB mode, installing from source, where the models go |
+| [Optional audio.cpp backend](docs/AUDIOCPP.md) | local GGUF models for music, speech and sound effects, build selection and rollback |
 | [Moore Threads GPUs](docs/MUSA.md) | preparing a MUSA environment by hand: PyTorch, vLLM and MATE, and the precisions the card runs |
 | [Command line](docs/CLI.md) and the [command reference](skills/acemusic/references/cli.md) | every command by task, and every option |
 | [App guide](docs/APP.md) and [desktop client](docs/desktop.md) | the page and the desktop app: making, editing and covering songs, the library, settings |
@@ -186,7 +180,7 @@ In Claude Code: `/plugin marketplace add ACE-Music/ACE-Music-V1-Flash`, then `/p
 
 ## License
 
-The source code in this repository is licensed under the [Apache License 2.0](LICENSE). The model weights are released under the [ACE Music v1 Flash Community License Agreement](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/blob/main/LICENSE). Third-party components retain their respective licenses, listed in [Acknowledgements and third-party code](docs/ACKNOWLEDGEMENTS.md).
+The source code in this repository is licensed under the [Apache License 2.0](LICENSE). Flash weights are released under the [ACE Music v1 Flash Community License Agreement](https://huggingface.co/ACE-Music/ACE-Music-V1-Flash/blob/main/LICENSE). Third-party components retain their respective licenses, listed in [Acknowledgements and third-party code](docs/ACKNOWLEDGEMENTS.md). [Model packages and licenses](docs/catalog/models.md)
 
 ## Citation
 

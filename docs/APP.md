@@ -4,6 +4,8 @@ English · [简体中文](i18n/zh/docs/APP.md) · [日本語](i18n/ja/docs/APP.m
 
 ACE Music V1 Flash has one screen for making songs. The desktop app shows it in its own window; a browser shows the same page at `http://127.0.0.1:23765`. Both talk to the service on this computer that holds the models, and so does the [`acemusic` command](CLI.md): a song made in one appears in the others.
 
+The silent demos use sample data in the English interface and shorten the wait for generation. Expand a GIF under any of the sections below.
+
 - [Open it](#open-it)
 - [The first start of the desktop app](#the-first-start-of-the-desktop-app)
 - [The screen](#the-screen)
@@ -34,16 +36,25 @@ The first time, the app goes through four steps before anything is installed:
 
 1. **This computer.** The graphics card, its memory and the system memory.
 2. **How the models will run.** The configuration chosen for that card. **Choose my own** opens the choices; **Back to the recommendation** drops yours.
-3. **Model files.** The folder that holds the models. **Download the models** fetches what the chosen configuration needs into that folder. It shows the size first, can be stopped, and continues where it stopped.
+3. **Model files.** Choose a folder and [select models](MODELS.md). Setup shows the download size when available. You can stop and resume downloads.
 4. **Start.** The app prepares its Python environment and starts the service, showing the time taken and the log. If a step fails, the message says why and **Retry** runs it again.
 
-The first start downloads Python packages and the models (12.8 GiB on a Mac), so it takes a while. Later starts go straight to the page. **Setup…** in the application menu opens the steps again.
+Choose **Songs**, **Speech** or **Sounds** before picking a model. Each task keeps its draft. Open the model menu for license links. In **Settings**, turn on **Reduce motion and disable smooth scrolling** to scroll immediately and stop the player glow.
+
+The first start downloads Python packages and the models, so it takes a while. Later starts go straight to the page. **Setup…** in the application menu opens the steps again.
 
 ## The screen
 
-<p align="center"><img src="images/app-page.png" width="900" alt="The page: Compose on the left, Library in the middle, Current song on the right, the player along the bottom"></p>
+<details>
+<summary>GIF · Switch between Songs, Speech and Sounds (16 s)</summary>
 
-<p align="center"><b>The page after choosing an example.</b> <b>Compose</b> (left) takes the description and the lyrics, <b>Library</b> (middle) lists every song, <b>Current song</b> (right) shows the plan, the score and the timings of the song you selected, and the player runs along the bottom.</p>
+<p align="center"><img src="images/switch-tasks.gif" alt="Switch between Songs, Speech and Sounds" width="100%"></p>
+
+</details>
+
+<p align="center"><img src="images/app-page.png" width="900" alt="The page: Songs, Speech and Sounds on the left, Library in the middle, Current song on the right, the player along the bottom"></p>
+
+<p align="center">Choose <b>Songs</b>, <b>Speech</b> or <b>Sounds</b> on the left. The active model determines the inputs. The library, details and player are shared.</p>
 
 The top bar shows the state of the models and of the current song:
 
@@ -57,9 +68,18 @@ The top bar shows the state of the models and of the current song:
 
 ## Make a song
 
+<details>
+<summary>GIF · Make a song with Flash, adjust the tempo, view the score and save an MP3 (36 s)</summary>
+
+<p align="center"><img src="images/app-page.gif" alt="Make a song with Flash, adjust the tempo, view the score and save an MP3" width="100%"></p>
+
+</details>
+
 1. In **Description**, say what the song should sound like: style, instruments, mood, voice, tempo.
 2. In **Lyrics**, write the words. Put section tags such as `[Verse]` and `[Chorus]` on their own lines. Leave it empty for an instrumental.
 3. Press **Generate**.
+
+To set the tempo before generating, choose **Score + audio** in Flash. Open **Edit plan** and click **Preview plan**. Review the key and length, change **BPM** and click **Generate**.
 
 The song appears in the library and becomes the current song. The model first writes a plan (tempo, key, metre, length, language), shown at the top of **Current song**, and then the music. With **Streaming** on, the player can start as soon as the first audio is ready, while the rest is still being written.
 
@@ -82,11 +102,16 @@ The song appears in the library and becomes the current song. The model first wr
 
 ## Start from an example
 
-<p align="center"><img src="images/app-prompts.png" width="900" alt="The prompt library: a list of example prompts with style and language tags and a Use button each"></p>
+<details>
+<summary>GIF · Search the prompt library and use an example (9 s)</summary>
+
+<p align="center"><img src="images/flash-prompts.gif" alt="Search the prompt library and use an example" width="100%"></p>
+
+</details>
 
 <p align="center"><b>The prompt library.</b> 200 examples in 30 languages, filtered by text, language and style. <b>Use</b> fills the description and the lyrics; a click on the text shows the lyrics first.</p>
 
-Three buttons at the top of **Compose**:
+Three buttons at the top of **Songs**:
 
 | Button | What it does |
 | --- | --- |
@@ -98,6 +123,15 @@ Saved prompts can be renamed, edited and deleted under **Mine**. The command sha
 
 ## Listen and download
 
+<details>
+<summary>GIF · Save inputs as JSON and try a new style with the same lyrics (11 s)</summary>
+
+<p align="center"><img src="images/flash-reuse.gif" alt="Save inputs as JSON and try a new style with the same lyrics" width="100%"></p>
+
+</details>
+
+To try another arrangement, choose **Reuse inputs** and change the description. **Export inputs JSON** saves the inputs to a file. Use **Import inputs JSON** to restore them later.
+
 The player at the bottom plays the current song: play and pause, previous and next song, back 10 seconds, from the start, and like or dislike. While a song is being generated, the page shows how many seconds are ready to play.
 
 In **Current song**:
@@ -107,12 +141,19 @@ In **Current song**:
 | The title | Edit it to rename the song |
 | **Download** | Saves the song as FLAC (lossless), MP3 (320 kbps) or WAV (24-bit); choose the format beside it |
 | **Copy** | Copies the description or the lyrics |
-| **Reuse inputs** | Puts this song's description, lyrics and settings back into **Compose** |
+| **Reuse inputs** | Puts this song's description, lyrics and settings back into **Songs** |
 | Bookmark | Saves this song's description and lyrics as a prompt |
 | **Change artwork** | Replaces the cover image with a PNG, JPEG or WebP of yours |
 | **Stage timings** | How long the language model, the DiT and the decoder took, and the log |
 
 ## Pause, stop and regenerate
+
+<details>
+<summary>GIF · Keep the first 45 seconds and regenerate the rest (11 s)</summary>
+
+<p align="center"><img src="images/flash-retake.gif" alt="Keep the first 45 seconds and regenerate the rest" width="100%"></p>
+
+</details>
 
 Beside **Generate**, the pause button pauses the song being made and turns into **Resume**; the stop button ends it. A stopped song keeps the audio it has and can be played and downloaded.
 
@@ -125,6 +166,13 @@ Beside **Generate**, the pause button pauses the song being made and turns into 
 The result is a new song in the library; the original stays.
 
 ## The score
+
+<details>
+<summary>GIF · Change A to Amaj7 in ABC and check the chord on the staff (16 s)</summary>
+
+<p align="center"><img src="images/flash-score.gif" alt="Change A to Amaj7 in ABC and check the chord on the staff" width="100%"></p>
+
+</details>
 
 A song made with **Score + audio** or **Score** has a musical score, shown in **Score** in three views:
 
@@ -144,10 +192,17 @@ The play button under the score plays the notes alone, without the song.
 
 ## Cover a song
 
+<details>
+<summary>GIF · Add a reference song and raise the vocal by an octave (13 s)</summary>
+
+<p align="center"><img src="images/flash-cover.gif" alt="Add a reference song and raise the vocal by an octave" width="100%"></p>
+
+</details>
+
 A cover keeps a song's melody and chords and gives it a new arrangement.
 
-1. Select the song in the library and press **Make a cover**, or drag it from the library onto **Reference song** in **Compose**.
-2. Write a description of the new arrangement. When the lyrics box is empty, the original's lyrics are filled in; change them if you want.
+1. With Flash selected, drag a song from the library onto **Reference song**. To inspect or edit its score first, click **Make a cover** in **Current song**.
+2. Describe the new arrangement and check the lyrics. Flash fills an empty lyrics box if the song has lyrics. Adjust the vocal register if needed.
 3. Press **Generate**.
 
 To cover a recording of your own, add it first with **Upload audio**.
@@ -155,6 +210,13 @@ To cover a recording of your own, add it first with **Upload audio**.
 A song that was generated with a score is covered directly. Any other song has to be turned into a score first, which needs SheetSage2, a separate download. The first time, the page shows the steps to install it; [COVER.md](COVER.md) has them too.
 
 ## The library
+
+<details>
+<summary>GIF · Browse covers and search by title (11 s)</summary>
+
+<p align="center"><img src="images/flash-library.gif" alt="Browse covers and search by title" width="100%"></p>
+
+</details>
 
 | Control | What it does |
 | --- | --- |
@@ -168,7 +230,7 @@ A song that was generated with a score is covered directly. Any other song has t
 
 A click on a song makes it the current song. In **Current song**, **Workspace** moves the song to another workspace and **Playlists** adds it to playlists or removes it.
 
-In **Current song**, choose **Delete song** and confirm to permanently remove the song, its library files and all playlist entries. Copies you downloaded stay on disk.
+In **Current song**, choose **Delete song**, or press the bin on the song's row in the library, and confirm to permanently remove the song, its library files and all playlist entries. Copies you downloaded stay on disk. A song that is still being made can be deleted once it has stopped or finished.
 
 The songs are files in the audio folder shown in **Settings**. They stay there when ACE Music is updated or removed.
 

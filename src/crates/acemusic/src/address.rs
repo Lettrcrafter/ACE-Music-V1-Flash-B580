@@ -68,6 +68,56 @@ fn process_alive(_pid: u32) -> bool {
     true
 }
 
+/// Windows cannot replace acemusic.exe until the original service process
+/// exits. Pin its identity before requesting a graceful shutdown. The listener
+/// may close before the scheduler and profiling threads finish.
+#[cfg(windows)]
+pub fn stop_and_wait(
+    pid: u32,
+    timeout: Duration,
+    stop: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    use anyhow::{Context, bail};
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        WaitForSingleObject,
+    };
+
+    // Read and wait only. Never terminate the service or wait on a reused PID.
+    let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+    let raw = unsafe { OpenProcess(access, 0, pid) };
+    if raw.is_null() {
+        return Err(std::io::Error::last_os_error()).context("Open ACE Music service for update");
+    }
+    // SAFETY: OpenProcess gave us a new, non-inheritable handle. Keep it
+    // alive during both the stop request and the exit-code check.
+    let _process = unsafe { OwnedHandle::from_raw_handle(raw) };
+    let result = stop();
+    let millis = timeout.as_millis().min(u128::from(u32::MAX - 1)) as u32;
+    match unsafe { WaitForSingleObject(raw, millis) } {
+        WAIT_OBJECT_0 => {
+            let mut code = 0;
+            if unsafe { GetExitCodeProcess(raw, &mut code) } == 0 {
+                return Err(std::io::Error::last_os_error()).context("Read service exit code");
+            }
+            // The shutdown reply can be lost while the process is exiting.
+            // Only a confirmed, clean exit can supersede a CLI transport error.
+            if code != 0 {
+                result?;
+                bail!("ACE Music service exited with code {code}");
+            }
+            Ok(())
+        }
+        WAIT_TIMEOUT => {
+            result?;
+            bail!("ACE Music service has not exited yet");
+        }
+        _ => Err(std::io::Error::last_os_error()).context("Wait for ACE Music service exit"),
+    }
+}
+
 /// The process of the running service that announced itself, if it still exists.
 pub fn announced_pid() -> Option<u32> {
     let state: Value = serde_json::from_slice(&fs::read(state_path()).ok()?).ok()?;
@@ -210,6 +260,35 @@ mod tests {
     #[test]
     fn a_full_range_gives_nothing() {
         assert_eq!(first_usable(|_| false, |_| false), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn installer_waits_for_the_original_process_even_if_the_stop_reply_is_lost() {
+        use std::process::{Command, Stdio};
+
+        // This child stands in for the service. It can only exit once the
+        // parent closes stdin, without opening a port or touching a real app.
+        for code in [0, 1] {
+            let mut child = Command::new("cmd.exe")
+                .args(["/d", "/q", "/c", &format!("set /p done= & exit /b {code}")])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let pid = child.id();
+            // A stop that returns too early or fails cannot authorize install.
+            assert!(stop_and_wait(pid, Duration::ZERO, || Ok(())).is_err());
+            let error =
+                stop_and_wait(pid, Duration::ZERO, || anyhow::bail!("stop failed")).unwrap_err();
+            assert_eq!(error.to_string(), "stop failed");
+            let result = stop_and_wait(pid, Duration::from_secs(10), || {
+                drop(child.stdin.take());
+                anyhow::bail!("shutdown response lost")
+            });
+            assert_eq!(child.wait().unwrap().code(), Some(code));
+            assert_eq!(result.is_ok(), code == 0);
+        }
     }
 
     #[test]

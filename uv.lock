@@ -19,7 +19,7 @@ constraints = [{ name = "apache-tvm-ffi", marker = "sys_platform == 'win32'", sp
 
 [[package]]
 name = "acemusic"
-version = "0.2.0"
+version = "0.3.1"
 source = { editable = "." }
 dependencies = [
     { name = "loguru" },
@@ -35,6 +35,9 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
+audiocpp = [
+    { name = "espeakng-loader" },
+]
 encoder-quant = [
     { name = "bitsandbytes" },
 ]
@@ -86,6 +89,7 @@ requires-dist = [
     { name = "compressed-tensors", marker = "extra == 'pytorch'", specifier = ">=0.17" },
     { name = "diffusers", marker = "extra == 'step15'", specifier = "==0.43.0" },
     { name = "diffusers", marker = "extra == 'step15-rocm'", specifier = "==0.43.0" },
+    { name = "espeakng-loader", marker = "extra == 'audiocpp'", specifier = "==0.2.4" },
     { name = "flash-linear-attention", marker = "sys_platform != 'darwin' and extra == 'pytorch'", specifier = ">=0.6" },
     { name = "loguru", specifier = ">=0.7" },
     { name = "mlx", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'mlx'", specifier = ">=0.32.5" },
@@ -118,7 +122,7 @@ requires-dist = [
     { name = "vllm", marker = "sys_platform == 'linux' and extra == 'vllm'", specifier = ">=0.34" },
     { name = "vllm", marker = "sys_platform == 'win32' and extra == 'vllm'", url = "https://github.com/aivrar/vllm-windows-build/releases/download/v0.33.0-win-cu130/vllm-0.33.0-cp313-cp313-win_amd64.whl" },
 ]
-provides-extras = ["mlx", "pytorch", "yue2", "step15", "step10", "yue2-rocm", "step15-rocm", "encoder-quant", "vllm"]
+provides-extras = ["audiocpp", "mlx", "pytorch", "yue2", "step15", "step10", "yue2-rocm", "step15-rocm", "encoder-quant", "vllm"]
 
 [[package]]
 name = "agent-detector"
@@ -1011,6 +1015,17 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/c0/4d/f5e9d9de19f4b8f9e33d802fe3efb0ef96e88d4d6d45d604f335bef2f1ef/email_validator-2.4.0.tar.gz", hash = "sha256:be487bc50bc3bd832a98515a55a15649d9bec06d954fa178663190714b6c4ee1", size = 55168, upload-time = "2026-11-14T20:21:28.125Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/b8/8b/99e715c59560afa0bf68f21ed16eec794d94293945f57934b70c5255d741/email_validator-2.4.0-py3-none-any.whl", hash = "sha256:4454e41c4e1c6b6caee34a1dc71d5e736791562be8fd179b02e298f796522684", size = 36810, upload-time = "2026-11-14T20:21:27.14Z" },
+]
+
+[[package]]
+name = "espeakng-loader"
+version = "0.2.4"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/a8/26/258c0cd43b9bc1043301c5f61767d6a6c3b679df82790c9cb43a3277b865/espeakng_loader-0.2.4-py3-none-macosx_11_0_arm64.whl", hash = "sha256:d27cdca31112226e7299d8562e889d3e38a1e48055c9ee381b45d669072ee59f", size = 9892565, upload-time = "2025-01-17T01:22:40.365Z" },
+    { url = "https://files.pythonhosted.org/packages/de/1e/25ec5ab07528c0fbb215a61800a38eca05c8a99445515a02d7fa5debcb32/espeakng_loader-0.2.4-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:08721baf27d13d461f6be6eed9a65277e70d68234ff484fd8b9897b222cdcb6d", size = 10078484, upload-time = "2025-01-17T01:22:43.373Z" },
+    { url = "https://files.pythonhosted.org/packages/d9/ad/1b768d8daffc2996e07bbcb6f534d8de3202cd75fce1f1c45eced1ce6465/espeakng_loader-0.2.4-py3-none-manylinux_2_28_aarch64.whl", hash = "sha256:d1e798141b46a050cdb75fcf3c17db969bb2c40394f3f4a48910655d547508b9", size = 10037736, upload-time = "2025-01-17T01:22:42.576Z" },
+    { url = "https://files.pythonhosted.org/packages/9d/ed/a3d872fbad4f3a3f3db0e8c31768ab14e77cd77306de16b8b20b1e1df7ea/espeakng_loader-0.2.4-py3-none-win_amd64.whl", hash = "sha256:41f1e08ac9deda2efd1ea9de0b81dab9f5ae3c4b24284f76533d0a7b1dd7abd7", size = 9437292, upload-time = "2025-01-17T01:23:27.463Z" },
 ]
 
 [[package]]

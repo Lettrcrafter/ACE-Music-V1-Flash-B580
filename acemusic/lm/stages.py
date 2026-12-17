@@ -104,6 +104,84 @@ class Controls:
             raise ValueError(f"Unknown control message: {kind}")
 
 
+# A long run of one id despite a repetition penalty suggests a stalled sampler (#17).
+# Detect the observable pattern without assuming a particular runtime or numeric cause.
+REPEAT_LIMIT = 16
+# Without a penalty a model may hold one code for a while; only ten seconds of it count.
+REPEAT_LIMIT_UNPENALIZED = 10 * contract.MUSIC_TOKEN_RATE_HZ
+# How often a song's music stage starts again from before such a run before it fails.
+REPEAT_RECOVERIES = 3
+
+
+def repeat_limit(sampling):
+    """The run of one id that stops a music stage with the given sampling settings."""
+    return REPEAT_LIMIT if sampling["penalty"] > 1 and sampling["window"] > 0 else REPEAT_LIMIT_UNPENALIZED
+
+
+class RepeatGuard:
+    """Stands between a music stage's runtime and its events: holds back the stage's trailing
+    run of one id until another id follows it, and stops the stage once the run is too long.
+
+    Holding the run back keeps it from the DiT, so a stage stopped here leaves no rendered
+    audio past ``emitted``, the number of ids the coordinator has. The runtime sees the stop
+    as a cancel (``exists()``) and raises ``Paused``; a runtime that does not read it (the
+    C++ program watches only the cancel file) finishes the stage and the rest is withheld.
+    """
+
+    def __init__(self, cancel, emit, *, limit, first, last, emitted):
+        self.cancel, self.send, self.limit = cancel, emit, limit
+        self.first, self.last = first, last
+        self.emitted = emitted
+        self.held = []
+        self.tripped = False
+
+    @property
+    def path(self):
+        return self.cancel.path
+
+    def exists(self):
+        return self.tripped or self.cancel.exists()
+
+    def __call__(self, event, **fields):
+        if event != "delta":
+            self.send(event, **fields)
+            return
+        if self.tripped:
+            return
+        release = []
+        for token in fields["ids"]:
+            if self.held and token != self.held[-1]:
+                release += self.held
+                self.held = []
+            self.held.append(token)
+            if len(self.held) >= self.limit:
+                self.tripped = True
+                break
+        self.release(release, fields["stage"])
+
+    def release(self, ids, stage):
+        if ids:
+            self.emitted += len(ids)
+            codes = contract.raw_music_tokens_from_ids(
+                ids, music_token_id_offset=self.first, music_token_id_max=self.last
+            )
+            self.send("delta", stage=stage, ids=ids, music_tokens=codes)
+
+    def flush(self, stage):
+        """The stage ended by itself: the run it ended on is music like any other."""
+        held, self.held = self.held, []
+        self.release(held, stage)
+
+    def rewind(self, state):
+        """Cut the stage's state back to what was emitted; return the run's id and length."""
+        dropped = state["ids"][self.emitted :]
+        del state["ids"][self.emitted :]
+        codes = sum(self.first <= token <= self.last for token in dropped)
+        if codes:
+            del state["music_tokens"][-codes:]
+        return self.held[-1], len(self.held)
+
+
 def completed_abc_prefix(text):
     """Recover only through the last emitted measure separator."""
     header = re.search(r"^K:[^\n]*\n", text, re.M)
@@ -298,7 +376,13 @@ class LMStages:
             thread.start()
         while group is not None and (batch := group.next_batch()) is not None:
             try:
-                results = self.decode_rows(batch)
+                results = list(self.decode_rows(batch))
+                if len(results) != len(batch):
+                    raise RuntimeError(f"Batch decoder returned {len(results)} results for {len(batch)} requests")
+                # None is RowGroup's pending marker, not a completed decode.
+                results = [
+                    RuntimeError("Missing batch decode result") if result is None else result for result in results
+                ]
             except Exception as error:
                 traceback.print_exc()
                 results = [error] * len(batch)
@@ -323,6 +407,13 @@ class LMStages:
         user = contract.prepare_user_prompt(o["caption"], o["lyrics"])
         chat = contract.build_chat_prompt(user + f"\n\n# Reference\nnone\nuse_abc: {str(o['abc']).lower()}")
         state = job.get("state") or {"stage": "plan", "prefix": self.encode(chat), "ids": [], "music_tokens": []}
+        # The prompt for every stage after the plan. With plan_caption_prompt the given
+        # description stands in for the caption there, so the score and music tokens see
+        # only it; the plan itself is still written from the user's caption.
+        later_user = user
+        if o.get("plan_caption_prompt") and o.get("plan_caption"):
+            later_user = contract.prepare_user_prompt(o["plan_caption"], o["lyrics"])
+        later_chat = contract.build_chat_prompt(later_user + f"\n\n# Reference\nnone\nuse_abc: {str(o['abc']).lower()}")
         # Recompute on resume as well: older sessions stored the planner's estimate as a limit.
         maximum = o.get("max_duration") or contract.MAX_DURATION_SECONDS
         state["music_limit"] = contract.code_generation_budget(o.get("duration") or maximum)
@@ -370,11 +461,15 @@ class LMStages:
         for key in ("bpm", "keyscale", "timesignature", "language"):
             if o.get(key) is not None:
                 value = o[key]
+                if key == "language":
+                    given[key] = contract.plan_language_text(value)
+                    continue
                 given[key] = str(int(value) if isinstance(value, float) and value.is_integer() else value)
         if o.get("duration"):
             given["duration"] = format(min(o["duration"], maximum), ".15g")
         preview = {}
         preview_lines = 0
+        plan_corrections = 0
         generated_tokens = 0
         last_reported = 0.0
         started = perf_counter()
@@ -401,7 +496,12 @@ class LMStages:
                     if metadata != preview:
                         preview = metadata
                         fields["metadata"] = metadata
-            emit(event, **fields)
+            # Measure accepted tokens at the sampler, before the repetition guard
+            # buffers the trailing run. The coordinator only sees released tokens.
+            if guard is None:
+                emit(event, **fields)
+            else:
+                guard(event, **fields)
             if event == "delta":
                 seconds = perf_counter() - started
                 if seconds - last_reported >= 0.5:
@@ -429,17 +529,57 @@ class LMStages:
                 log.debug(
                     "stage {}: sampling at most {} tokens from {} in the prefix", stage, limit, len(state["prefix"])
                 )
-                reason, stop = self.sample(
-                    state,
-                    seed=(
-                        contract.cot_retry_seed(seed, state.get("attempt", 0))
-                        if stage == "plan"
-                        else seed + int(stage == "music")
-                    ),
-                    limit=limit,
-                    cancel=cancel,
-                    emit=stage_event,
-                )
+                guard = None
+                if stage == "music":
+                    guard = RepeatGuard(
+                        cancel,
+                        emit,
+                        limit=repeat_limit(self.sampling["music"]),
+                        first=self.first,
+                        last=self.last,
+                        emitted=len(state["ids"]),
+                    )
+                recoveries = state.get("repeat_recoveries", 0)
+                try:
+                    reason, stop = self.sample(
+                        state,
+                        seed=(
+                            contract.cot_retry_seed(seed, state.get("attempt", 0))
+                            if stage == "plan"
+                            # A music stage started again after a stuck run samples anew.
+                            else seed + int(stage == "music") + recoveries
+                        ),
+                        limit=limit,
+                        cancel=guard or cancel,
+                        emit=stage_event,
+                    )
+                except Paused:
+                    if guard is not None and not guard.tripped:
+                        guard.flush(stage)
+                    if guard is not None and guard.tripped and cancel.exists():
+                        # Cancelled as the run was found: the song is kept without it.
+                        guard.rewind(state)
+                    if guard is None or not guard.tripped or cancel.exists():
+                        raise
+                if guard is not None and guard.tripped:
+                    token, count = guard.rewind(state)
+                    message = (
+                        f"The language model wrote token {token} {count} times in a row after "
+                        f"{len(state['ids'])} music-stage tokens"
+                    )
+                    log.warning("{}", message)
+                    if recoveries >= REPEAT_RECOVERIES:
+                        raise RuntimeError(
+                            f"{message}, {recoveries + 1} times in this song. Restarting the music stage "
+                            "did not help; try the staged mode (acemusic service start --staged) or "
+                            "another language model precision"
+                        )
+                    state["repeat_recoveries"] = recoveries + 1
+                    emit("warning", message=f"{message}; the music stage goes on from before that run")
+                    emit("checkpoint", state=state)
+                    continue
+                if guard is not None:
+                    guard.flush(stage)
                 ended = perf_counter()
                 # Capture the LM's own clock. The coordinator may still be rendering audio
                 # when it reads this packet, especially when several songs share a worker.
@@ -481,10 +621,18 @@ class LMStages:
                             raise ValueError("The language model did not close the plan")
                         forced = given_plan_prefix(plan, given)
                         if forced is not None:
-                            # The model goes on from the given field, written as given.
+                            # Each pass fixes at least one field. A runtime that drops
+                            # the supplied prefix must not keep the worker busy forever.
+                            plan_corrections += 1
+                            if plan_corrections > len(given):
+                                raise ValueError("The model did not retain the requested plan fields")
                             state["ids"] = self.encode(forced)
                             emit("checkpoint", state=state)
                             continue
+                        if o.get("plan_caption"):
+                            # The given description stands in the plan; the music tokens and
+                            # the DiT follow it in place of the model's own.
+                            plan = contract.replace_cot_caption(plan, o["plan_caption"])
                         meta = contract.parse_cot_metadata(plan)
                         if "duration" in given:
                             # The plan holds the requested length as written; the 30-second floor of
@@ -496,6 +644,7 @@ class LMStages:
                         attempt = state.get("attempt", 0) + 1
                         if attempt >= 5:
                             raise
+                        plan_corrections = 0
                         state.update(ids=[], attempt=attempt)
                         preview_lines = 0
                         if preview:
@@ -537,7 +686,7 @@ class LMStages:
                         "timesignature": meta.get("timesignature"),
                         "keyscale": meta.get("keyscale"),
                         "vocal_language": meta.get("language"),
-                        "caption_source": cap_source,
+                        "caption_source": "given" if o.get("plan_caption") else cap_source,
                     }
                     state.update(
                         plan=plan,
@@ -551,7 +700,7 @@ class LMStages:
                         # A cover: the given score stands where the model would write its own, in
                         # the training layout "\n<abc>\n" + score + "\n</abc>".
                         score = o["score"] + "\n</abc>"
-                        state["abc_prompt_ids"] = self.encode(chat + plan + "\n<abc>\n")
+                        state["abc_prompt_ids"] = self.encode(later_chat + plan + "\n<abc>\n")
                         state["abc_tokens"] = self.encode(score)
                         state["abc"] = o["score"] + "\n"
                         emit("abc_prefix", text=o["score"])
@@ -559,13 +708,13 @@ class LMStages:
                         if not o["music"]:
                             break
                         state.update(
-                            stage="music", prefix=self.encode(chat + plan + "\n<abc>\n" + score + "\n\n"), ids=[]
+                            stage="music", prefix=self.encode(later_chat + plan + "\n<abc>\n" + score + "\n\n"), ids=[]
                         )
                         emit("checkpoint", state=state)
                         continue
                     next_stage = "abc" if o["abc"] else "music"
                     suffix = "\n<abc>\n" if o["abc"] else "\n\n"
-                    state.update(stage=next_stage, prefix=self.encode(chat + plan + suffix), ids=[])
+                    state.update(stage=next_stage, prefix=self.encode(later_chat + plan + suffix), ids=[])
                 elif stage == "abc":
                     score = self.decode(state["ids"])
                     if stop == "</abc>" and "</abc>" in score and not score.endswith("</abc>"):
@@ -582,7 +731,7 @@ class LMStages:
                         if not complete:
                             if not o["music"]:
                                 raise ValueError("The score has no playable bar")
-                            without_abc = contract.build_chat_prompt(user + "\n\n# Reference\nnone\nuse_abc: false")
+                            without_abc = contract.build_chat_prompt(later_user + "\n\n# Reference\nnone\nuse_abc: false")
                             state.update(
                                 stage="music", prefix=self.encode(without_abc + state["plan"] + "\n\n"), ids=[]
                             )
@@ -597,7 +746,7 @@ class LMStages:
                     if not o["music"]:
                         break
                     state.update(
-                        stage="music", prefix=self.encode(chat + state["plan"] + "\n<abc>\n" + score + "\n\n"), ids=[]
+                        stage="music", prefix=self.encode(later_chat + state["plan"] + "\n<abc>\n" + score + "\n\n"), ids=[]
                     )
                 else:
                     if not state["music_tokens"]:

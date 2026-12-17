@@ -24,7 +24,11 @@ class AcousticModel(Qwen):
         load_yue2(root)
         from yue2.tokenization_yue2 import YuE2TextTokenizer
 
-        super().__init__(root, bits)
+        from ..mlx.lora import merge
+
+        super().__init__(root, 16)
+        merge("yue2", self.w)
+        self.quantize_ar(bits)
         self.tokenizer = YuE2TextTokenizer(root / "qwen.tiktoken")
 
     def velocity(self, state, t, cache):

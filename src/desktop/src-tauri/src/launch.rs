@@ -208,6 +208,17 @@ impl Launcher {
         *self.started.lock().unwrap() = acemusic::address::announced_pid();
     }
 
+    /// Whether the service has a song being generated or waiting in its queue. An update
+    /// stops the service, so it is installed only when this is false or the user agrees.
+    pub fn activity(&self) -> Result<bool> {
+        Ok(self.running()?.is_some_and(|info| {
+            info["busy"] == true
+                || info["queued"]
+                    .as_array()
+                    .is_some_and(|queue| !queue.is_empty())
+        }))
+    }
+
     /// Whether closing the window should stop the service: this client started it, and the
     /// service announced now is still that one, not one started since by another client.
     pub fn owns_service(&self) -> bool {
@@ -244,13 +255,62 @@ impl Launcher {
         });
     }
 
+    /// Only the updater needs to replace the running Windows executable.
+    pub fn stop_for_update(&self) -> Result<()> {
+        #[cfg(windows)]
+        {
+            let pid = (*self.started.lock().unwrap()).context("Missing service process")?;
+            acemusic::address::stop_and_wait(pid, Duration::from_secs(10), || {
+                if acemusic::address::announced_pid() != Some(pid) {
+                    bail!("The running service changed before the update");
+                }
+                self.stop()
+            })?;
+            if acemusic::address::announced_pid().is_some() {
+                bail!("Another ACE Music service started during the update");
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        self.stop()
+    }
+
     pub fn stop(&self) -> Result<()> {
         // The CLI owns graceful shutdown, its timeout and worker cleanup.
         // Do not kill a process by PID or stop a song instead of the service.
-        acemusic::runtime::run(self.command().args(["service", "stop"]), &mut |line| {
-            self.line(line)
-        })
+        // Stop has bounded output. Capture it separately from the setup log
+        // so an updater dialog can show the actual error from this command.
+        let output = self
+            .command()
+            .args(["service", "stop"])
+            .output()
+            .context("acemusic service stop")?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        for line in String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .chain(stderr.lines())
+        {
+            self.line(line);
+        }
+        if !output.status.success() {
+            bail!(
+                "acemusic service stop ({}) — {}",
+                output.status,
+                stop_detail(&stderr)
+            );
+        }
+        Ok(())
     }
+}
+
+fn stop_detail(stderr: &str) -> String {
+    // Prefer the CLI's error over progress messages. Bound native dialog size.
+    let reason = stderr
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("Error: "))
+        .unwrap_or_else(|| stderr.trim());
+    reason.chars().take(1024).collect()
 }
 
 /// What the setup page shows first: the computer, the configuration recommended for it,
@@ -273,6 +333,9 @@ pub fn onboarding(running: bool) -> Value {
     });
     serde_json::json!({
         "running": running,
+        "audio_models": crate::audio_models::cards(),
+        "audio_pin": acemusic::audio_install::PIN,
+        "saved_engine": crate::audio_models::saved_engine(&settings),
         "hardware": hardware,
         "recommended": recommended,
         "settings": {
@@ -293,10 +356,31 @@ pub use acemusic::settings::checked_launch;
 /// Save what the setup page chose and mark setup as done.
 pub fn save_setup(models: Option<&str>, launch: &Value, sheetsage2: bool) -> Result<()> {
     let mut values = serde_json::json!({"launch": checked_launch(launch)?, "onboarded": true});
-    if let Some(folder) = models.filter(|text| !text.trim().is_empty()) {
+    let folder = models.filter(|text| !text.trim().is_empty());
+    if launch["model"] == "audiocpp" && folder.is_none() {
+        bail!("Choose an audio.cpp model directory first");
+    }
+    if let Some(folder) = folder {
         let folder = std::path::absolute(folder.trim())?;
         if !folder.is_dir() {
             bail!("No folder at {}", folder.display());
+        }
+        let engine_ready = || {
+            if launch["audiocpp_version"] == acemusic::audio_install::PIN {
+                return crate::audio_engine::ready();
+            }
+            crate::audio_models::saved_engine(&acemusic::settings::read()).is_some_and(
+                |(id, version)| launch["audiocpp"] == id && launch["audiocpp_version"] == version,
+            )
+        };
+        if launch["model"] == "audiocpp"
+            && (!engine_ready()
+                || !crate::audio_catalog::launchable(launch["audiocpp"].as_str().unwrap_or(""))
+                || !crate::audio_models::installed(&folder)
+                    .iter()
+                    .any(|id| launch["audiocpp"] == *id))
+        {
+            bail!("Complete setup for the selected audio.cpp model first");
         }
         let selected = acemusic::addons::Addons {
             step: acemusic::addons::Step15::from_launch(launch)?,
@@ -316,9 +400,16 @@ pub fn save_setup(models: Option<&str>, launch: &Value, sheetsage2: bool) -> Res
         values["models"] = folder.to_string_lossy().into_owned().into();
     }
     let previous = acemusic::settings::read();
-    let changed = ["model", "step_lm", "step_dit", "step_vae"]
-        .iter()
-        .any(|key| previous["launch"][key] != values["launch"][key]);
+    let changed = [
+        "model",
+        "audiocpp",
+        "audiocpp_version",
+        "step_lm",
+        "step_dit",
+        "step_vae",
+    ]
+    .iter()
+    .any(|key| previous["launch"][key] != values["launch"][key]);
     if changed && previous["onboarded"] == true && previous["models"].is_string() {
         acemusic::settings::ModelSwitch::save(&values, &previous)?;
     } else {
@@ -330,6 +421,15 @@ pub fn save_setup(models: Option<&str>, launch: &Value, sheetsage2: bool) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_dialog_uses_the_current_command_error_without_terminal_instructions() {
+        let stderr =
+            "Waiting for model processes…\r\nError: Could not confirm service shutdown\r\n";
+        assert_eq!(stop_detail(stderr), "Could not confirm service shutdown");
+        assert_eq!(stop_detail("Access denied\n"), "Access denied");
+        assert_eq!(stop_detail(&"错".repeat(2000)).chars().count(), 1024);
+    }
 
     #[test]
     fn launch_choices_are_checked_before_saving() {
@@ -382,6 +482,70 @@ mod tests {
             cli: PathBuf::from("/missing-fixture-cli"),
             started: Mutex::new(None),
         })
+    }
+
+    #[test]
+    fn bundled_stop_reports_the_server_error_and_waits_for_a_draining_listener() {
+        use std::io::{BufRead, BufReader};
+        use std::time::Instant;
+
+        // Run the same staged CLI as the desktop, including its hidden Windows
+        // console, against an isolated HTTP fixture. Never discover a user port.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        // Cargo's test executable layout varies across toolchains. Use the
+        // input staged by build_desktop.py for this exact Tauri target.
+        let cli = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("binaries")
+            .join(format!(
+                "acemusic-{}{}",
+                env!("TAURI_ENV_TARGET_TRIPLE"),
+                std::env::consts::EXE_SUFFIX
+            ));
+        assert!(cli.is_file(), "Missing staged CLI at {}", cli.display());
+        let launcher = Launcher {
+            progress: Mutex::new(Progress::default()),
+            url: format!("http://{address}/").parse().unwrap(),
+            cli,
+            started: Mutex::new(None),
+        };
+        let drain = Duration::from_millis(3600);
+        let server = thread::spawn(move || {
+            for (status, body) in [
+                ("503 Busy", r#"{"error":"fixture refused shutdown"}"#),
+                ("202 Accepted", r#"{"shutting_down":true}"#),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with("POST /api/shutdown "));
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                }
+                let mut request = [0; 2];
+                reader.read_exact(&mut request).unwrap();
+                assert_eq!(&request, b"{}");
+                write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            // The old updater timed out asking /api/info after three seconds.
+            thread::sleep(drain);
+        });
+        let error = format!("{:#}", launcher.stop().unwrap_err());
+        assert!(error.contains("fixture refused shutdown"), "{error}");
+        let started = Instant::now();
+        launcher.stop().unwrap();
+        assert!(started.elapsed() >= drain);
+        server.join().unwrap();
     }
 
     #[test]

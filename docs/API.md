@@ -203,7 +203,12 @@ curl -s -X POST $ACE/api/sessions -d '{
 | `abc` | boolean | `true`: write a score before the music |
 | `music` | boolean | `false`: write the score only, no audio |
 | `score` | text | An ABC score to follow instead of writing one. Its tempo, key and metre go into the plan. |
+| `score_octaves` | -2 to 2 | Move the vocal line of `score` by whole octaves before following it, for a cover sung by another voice: `1` lets a woman sing a man's song, `-1` the reverse. The moved score is what the song keeps. |
+| `score_semitones` | -12 to 12 | Move the whole of `score` to another key by semitones before following it: the key, every note and the chord names. A man's song is often sung by a woman a fourth or fifth higher (5 or 7). |
 | `bpm`, `keyscale`, `timesignature` | number, text, number | Replace the plan's tempo, key (`"B♭ major"`) and beats per bar |
+| `language` | text | The vocal language as one code such as `en` or `ko`, written into the plan |
+| `plan_caption` | text | A description that replaces the one the model writes in its plan, up to 2048 characters. The music tokens and the DiT follow it; `metadata.condition.caption_source` is then `given`. Placeholders such as `N/A` and model markers such as `</think>` are refused. |
+| `plan_caption_prompt` | boolean | `true`: after the plan, the score and music stages also read `plan_caption` in place of `caption`. Needs `plan_caption`; the description, lyrics and their headings must fit 4096 characters. Default `false`. |
 | `streaming` | boolean | Flash defaults to `true`. For ACE-Step 1.5, set `true` to stream. YuE2 and ACE-Step 1.0 always render the whole song. |
 | `batch` | integer | Number of songs to start, with seeds `seed`, `seed + 1`, … |
 | `concurrency` | 1 to 4 | How many queued new songs may be generated together. Default 1. |
@@ -221,6 +226,23 @@ A song's `status` is one of:
 | `stopped` | Ended early; what was generated is kept |
 | `complete` | Finished |
 | `failed` | An error ended it; the last `error` event says why |
+
+### Preview and edit a Flash plan
+
+Send a description with `"abc": false` and `"music": false`, without a score.
+This creates a library entry with no audio. Read the final `metadata` event.
+For the song, send a new request with the original `caption`, lyrics and resolved seed.
+Copy the plan's description to `plan_caption` and set any of `language`, `bpm`,
+`duration`, `keyscale` and `timesignature`. Omit a field to let Flash choose it.
+Set `music` to true and select `abc` independently.
+
+The web page exports a UTF-8 JSON file with `format` set to
+`acemusic-generation-inputs`, `version` set to 1, and two objects.
+
+- `options` holds the direct Flash inputs for one song, including edited plan fields and a numeric seed. Exporting a draft resolves a random seed and displays it in the form.
+- `runtime` records `model` (`flash`) and available precision, loop depth and window settings. These settings stay local on import. An active LoRA adds `lora` with `name`, `sha256` and `scale`. A missing or null `lora` means no adapter.
+
+Import checks the file (up to 64 KiB) and the current adapter's digest and strength before replacing the form. The adapter can have a different local filename. Import never starts generation or switches adapters. Uploads, covers and requests with a supplied score cannot be exported in this format.
 
 ### `GET /api/sessions/{id}`
 
@@ -451,12 +473,12 @@ Set `launch.loop_depth` to 1, 2 or 3 in either mode to choose the number of pass
 Whether a newer release of ACE Music is published. `GET` reports what is known without reaching the network:
 
 ```json
-{"current": "0.1.0", "auto": true, "skipped": null, "checked": true,
+{"current": "0.1.0", "auto": true, "auto_download": false, "skipped": null, "checked": true,
  "latest": "0.2.0", "available": true, "notes": null,
  "url": "https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/tag/v0.2.0", "error": null}
 ```
 
-`checked` is false until this service has asked; `latest`, `available`, `notes`, `url` and `error` come with the answer. `POST` saves `auto` (check at start; `check_updates` in `settings.json`) and `skip` (a version not to offer again, or `null`; `skipped_update`), and with `"check": true` asks now: the release's `latest.json`, or GitHub's latest-release API for a release without one. The request carries no information about the computer. `ACEMUSIC_UPDATE_URL` names another manifest, for tests or a mirror.
+`checked` is false until this service has asked; `latest`, `available`, `notes`, `url` and `error` come with the answer. `POST` saves `auto` (check at start; `check_updates` in `settings.json`), `auto_download` (the desktop client downloads a release it finds by itself; `auto_download_updates`, off unless turned on) and `skip` (a version not to offer again, or `null`; `skipped_update`), and with `"check": true` asks now: the release's `latest.json`, or GitHub's latest-release API for a release without one. The request carries no information about the computer. `ACEMUSIC_UPDATE_URL` names another manifest, for tests or a mirror.
 
 ## Performance profile
 

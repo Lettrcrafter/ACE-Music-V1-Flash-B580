@@ -11,6 +11,7 @@
 - [生成第一首歌之前](#before-the-first-song)
 - [生成歌曲](#make-a-song)
 - [歌词、时长和随机种子](#lyrics-length-and-seed)
+- [编辑计划](#edit-the-plan)
 - [示例与已保存的提示词](#examples-and-saved-prompts)
 - [曲库](#the-library)
 - [保存音频](#save-audio)
@@ -90,6 +91,28 @@ Coffee steam and an open door
 [Chorus]
 Stay a little longer
 ```
+
+<a id="edit-the-plan"></a>
+
+## 编辑计划
+
+模型在生成音乐之前会先写一份计划，内容包括描述、速度、调性、拍号、时长和语言。音乐 token 和 DiT 都遵循这份计划，所以不改提示词、只编辑计划，也能改变歌曲。
+
+```sh
+acemusic plan "warm R&B, female vocal" --lyrics-file words.txt --seed 42 -o song.plan.yaml
+# edit song.plan.yaml, then
+acemusic run "warm R&B, female vocal" --lyrics-file words.txt --seed 42 --plan song.plan.yaml -o song.flac
+```
+
+| 选项 | 含义 |
+| --- | --- |
+| `acemusic plan … -o FILE` | 只写出计划，每行一个 `字段: 值`。它仍会在曲库中添加一个没有音频的条目。带 `--score` 或 `--cover` 时也会读取该乐谱。 |
+| `acemusic plan --from ID` | 写出已有歌曲的计划，不生成任何内容。 |
+| `--plan FILE` | 固定文件中的字段。删除某一行即可让模型自行决定该字段；以 `#` 开头的行是注释。同时给出 `--duration` 时，它优先于文件中的值。 |
+| `--plan-caption TEXT`, `--plan-caption-file FILE` | 只替换计划中的描述。不能与自带描述的 `--plan` 同时使用。 |
+| `--plan-caption-prompt` | 计划之后，乐谱和音乐阶段也改为读取编辑后的描述，而不是传给 `run` 的描述。默认关闭。 |
+
+字段包括 `bpm`、`caption`、`duration`、`keyscale`（如 `B♭ minor` 或 `F# major`）、`language`（一个代码，如 `en`）和 `timesignature`（每小节拍数，如 `4`）。描述过长时，速度、调性和时长可能被挤出 DiT 的 512 token 文本输入，请把描述控制在几句话以内。
 
 <a id="examples-and-saved-prompts"></a>
 

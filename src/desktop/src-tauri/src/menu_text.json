@@ -28,7 +28,12 @@
     "update_later": "Later",
     "update_latest": "ACE Music {current} is the latest version.",
     "update_failed": "Could not update: {error}",
-    "update_downloading": "ACE Music — downloading the update {percent}%"
+    "update_retry": "Choose “{check}” before quitting to retry without downloading again.",
+    "update_downloading": "ACE Music — downloading the update {percent}%",
+    "update_ready": "ACE Music {version} has been downloaded. Installing restarts ACE Music and stops the service for a moment.",
+    "update_ready_busy": "ACE Music {version} has been downloaded. A song is being generated now: installing would stop it, so it can wait until you quit ACE Music.",
+    "update_restart_now": "Restart and Install Now",
+    "update_on_quit": "Install When I Quit"
   },
   "zh": {
     "setup": "设置…",
@@ -59,7 +64,12 @@
     "update_later": "以后再说",
     "update_latest": "ACE Music {current} 已是最新版本。",
     "update_failed": "无法更新：{error}",
-    "update_downloading": "ACE Music — 正在下载更新 {percent}%"
+    "update_retry": "退出前，选择“{check}”即可重试，无需重新下载。",
+    "update_downloading": "ACE Music — 正在下载更新 {percent}%",
+    "update_ready": "ACE Music {version} 已下载好。安装会重启 ACE Music，服务会短暂停止。",
+    "update_ready_busy": "ACE Music {version} 已下载好。现在有歌曲正在生成，安装会中断它，可以等你退出 ACE Music 时再装。",
+    "update_restart_now": "立即重启并安装",
+    "update_on_quit": "退出时安装"
   },
   "ja": {
     "setup": "設定…",
@@ -90,7 +100,12 @@
     "update_later": "後で",
     "update_latest": "ACE Music {current} は最新バージョンです。",
     "update_failed": "アップデートできませんでした：{error}",
-    "update_downloading": "ACE Music — アップデートをダウンロード中 {percent}%"
+    "update_retry": "終了する前に「{check}」を選ぶと、再ダウンロードせずに再試行できます。",
+    "update_downloading": "ACE Music — アップデートをダウンロード中 {percent}%",
+    "update_ready": "ACE Music {version} のダウンロードが完了しました。インストールすると ACE Music が再起動し、サービスが一時的に停止します。",
+    "update_ready_busy": "ACE Music {version} のダウンロードが完了しました。現在曲を生成中で、インストールすると中断されるため、ACE Music の終了時にインストールできます。",
+    "update_restart_now": "今すぐ再起動してインストール",
+    "update_on_quit": "終了時にインストール"
   },
   "ko": {
     "setup": "설정…",
@@ -121,7 +136,12 @@
     "update_later": "나중에",
     "update_latest": "ACE Music {current}은(는) 최신 버전입니다.",
     "update_failed": "업데이트하지 못했습니다: {error}",
-    "update_downloading": "ACE Music — 업데이트 다운로드 중 {percent}%"
+    "update_retry": "종료하기 전에 ‘{check}’를 선택하면 다시 다운로드하지 않고 재시도할 수 있습니다.",
+    "update_downloading": "ACE Music — 업데이트 다운로드 중 {percent}%",
+    "update_ready": "ACE Music {version} 다운로드가 끝났습니다. 설치하면 ACE Music이 다시 시작되고 서비스가 잠시 멈춥니다.",
+    "update_ready_busy": "ACE Music {version} 다운로드가 끝났습니다. 지금 곡을 생성하는 중이라 설치하면 중단되므로, ACE Music을 종료할 때 설치할 수 있습니다.",
+    "update_restart_now": "지금 다시 시작하여 설치",
+    "update_on_quit": "종료할 때 설치"
   },
   "es": {
     "setup": "Configuración…",
@@ -152,7 +172,12 @@
     "update_later": "Más tarde",
     "update_latest": "ACE Music {current} es la última versión.",
     "update_failed": "No se pudo actualizar: {error}",
-    "update_downloading": "ACE Music — descargando la actualización {percent}%"
+    "update_retry": "Antes de salir, elige «{check}» para reintentar sin volver a descargar la actualización.",
+    "update_downloading": "ACE Music — descargando la actualización {percent}%",
+    "update_ready": "Se ha descargado ACE Music {version}. Al instalarlo, ACE Music se reinicia y el servicio se detiene un momento.",
+    "update_ready_busy": "Se ha descargado ACE Music {version}. Ahora se está generando una canción y la instalación la detendría; puede esperar a que cierres ACE Music.",
+    "update_restart_now": "Reiniciar e instalar ahora",
+    "update_on_quit": "Instalar al salir"
   },
   "fr": {
     "setup": "Configuration…",
@@ -183,7 +208,12 @@
     "update_later": "Plus tard",
     "update_latest": "ACE Music {current} est la dernière version.",
     "update_failed": "Mise à jour impossible : {error}",
-    "update_downloading": "ACE Music — téléchargement de la mise à jour {percent} %"
+    "update_retry": "Avant de quitter, choisissez « {check} » pour réessayer sans télécharger à nouveau la mise à jour.",
+    "update_downloading": "ACE Music — téléchargement de la mise à jour {percent} %",
+    "update_ready": "ACE Music {version} a été téléchargé. L’installation redémarre ACE Music et arrête le service un instant.",
+    "update_ready_busy": "ACE Music {version} a été téléchargé. Une chanson est en cours de génération et l’installation l’interromprait ; elle peut attendre que vous quittiez ACE Music.",
+    "update_restart_now": "Redémarrer et installer maintenant",
+    "update_on_quit": "Installer en quittant"
   },
   "pt-BR": {
     "setup": "Configuração…",
@@ -214,7 +244,12 @@
     "update_later": "Mais tarde",
     "update_latest": "O ACE Music {current} é a versão mais recente.",
     "update_failed": "Não foi possível atualizar: {error}",
-    "update_downloading": "ACE Music — baixando a atualização {percent}%"
+    "update_retry": "Antes de sair, escolha “{check}” para tentar de novo sem baixar a atualização novamente.",
+    "update_downloading": "ACE Music — baixando a atualização {percent}%",
+    "update_ready": "O ACE Music {version} foi baixado. A instalação reinicia o ACE Music e para o serviço por um momento.",
+    "update_ready_busy": "O ACE Music {version} foi baixado. Uma música está sendo gerada agora e a instalação a interromperia; ela pode esperar até você fechar o ACE Music.",
+    "update_restart_now": "Reiniciar e instalar agora",
+    "update_on_quit": "Instalar ao sair"
   },
   "ru": {
     "setup": "Настройка…",
@@ -245,7 +280,12 @@
     "update_later": "Позже",
     "update_latest": "ACE Music {current} — последняя версия.",
     "update_failed": "Не удалось обновить: {error}",
-    "update_downloading": "ACE Music — загрузка обновления {percent}%"
+    "update_retry": "До выхода выберите «{check}», чтобы повторить попытку без повторной загрузки.",
+    "update_downloading": "ACE Music — загрузка обновления {percent}%",
+    "update_ready": "ACE Music {version} загружена. Установка перезапустит ACE Music и ненадолго остановит службу.",
+    "update_ready_busy": "ACE Music {version} загружена. Сейчас создаётся песня, и установка прервёт её; можно установить при выходе из ACE Music.",
+    "update_restart_now": "Перезапустить и установить",
+    "update_on_quit": "Установить при выходе"
   },
   "ar": {
     "setup": "الإعداد…",
@@ -276,7 +316,12 @@
     "update_later": "لاحقًا",
     "update_latest": "ACE Music {current} هو أحدث إصدار.",
     "update_failed": "تعذّر التحديث: {error}",
-    "update_downloading": "ACE Music — جارٍ تنزيل التحديث {percent}%"
+    "update_retry": "قبل الخروج، اختر «{check}» للمحاولة مجددًا دون إعادة التنزيل.",
+    "update_downloading": "ACE Music — جارٍ تنزيل التحديث {percent}%",
+    "update_ready": "تم تنزيل ACE Music {version}. يؤدي التثبيت إلى إعادة تشغيل ACE Music وإيقاف الخدمة لحظة.",
+    "update_ready_busy": "تم تنزيل ACE Music {version}. يجري الآن توليد أغنية وسيوقفها التثبيت، لذا يمكن تأجيله حتى تغلق ACE Music.",
+    "update_restart_now": "إعادة التشغيل والتثبيت الآن",
+    "update_on_quit": "التثبيت عند الإغلاق"
   },
   "hi": {
     "setup": "सेटअप…",
@@ -307,6 +352,11 @@
     "update_later": "बाद में",
     "update_latest": "ACE Music {current} नवीनतम संस्करण है।",
     "update_failed": "अपडेट नहीं हो सका: {error}",
-    "update_downloading": "ACE Music — अपडेट डाउनलोड हो रहा है {percent}%"
+    "update_retry": "बाहर निकलने से पहले “{check}” चुनकर दोबारा डाउनलोड किए बिना फिर से कोशिश करें।",
+    "update_downloading": "ACE Music — अपडेट डाउनलोड हो रहा है {percent}%",
+    "update_ready": "ACE Music {version} डाउनलोड हो गया है। इंस्टॉल करने पर ACE Music फिर से शुरू होगा और सेवा कुछ देर के लिए रुकेगी।",
+    "update_ready_busy": "ACE Music {version} डाउनलोड हो गया है। अभी एक गाना बन रहा है और इंस्टॉल करने से वह रुक जाएगा, इसलिए इसे ACE Music बंद करते समय इंस्टॉल किया जा सकता है।",
+    "update_restart_now": "अभी फिर से शुरू करें और इंस्टॉल करें",
+    "update_on_quit": "बंद करते समय इंस्टॉल करें"
   }
 }

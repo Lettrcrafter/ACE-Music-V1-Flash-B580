@@ -27,7 +27,7 @@ Native clients prepare their Python environment with uv. Developers need Python 
 
 ## Install
 
-One line installs the `acemusic` program, its Python environment and the models for your GPU, the same steps the desktop client runs on first start:
+On a first install, one line installs the `acemusic` program, its Python environment and the models for your GPU. If a CLI already exists at the install path, the scripts replace only the program. They leave the running service, settings and models alone:
 
 ```sh
 curl -fsSL https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/latest/download/install.sh | sh    # macOS (Apple silicon), Linux (x86-64)
@@ -141,7 +141,7 @@ See the [command reference](../skills/acemusic/references/cli.md) and the [servi
 
 Apple silicon uses the same MLX environment for Flash, both ACE-Step versions and YuE2. Install the `mlx` extra from source. The model-specific Torch extras below apply to PyTorch installations. The original model files work directly. Switching backends needs no converted weights. SheetSage2 stays separate.
 
-On MLX, ACE-Step 1.5 automatically uses 8-bit LM projections for the 0.6B LM or Macs with at least 24 GiB of memory. Below 24 GiB, ACE-Step 1.5 runs in stages. The staged 4B LM and YuE2 use 8 bits with at least 16 GiB, otherwise 4 bits. These thresholds are estimates. Override with `--bits 4`, `--bits 8` or `--bits 16`. This is an in-memory choice. It leaves the audio models and files unchanged. ACE-Step 1.0 has no music LM. Use `--backend pytorch` for the Torch path. On Linux with NVIDIA, ACE-Step 1.5 can automatically use an installed vLLM profile with at least 24 GiB of available GPU memory and no explicit device or staging override. Otherwise it uses Transformers. C++ and GGUF remain Flash-specific.
+On MLX, ACE-Step 1.5 automatically uses 8-bit LM projections for the 0.6B LM or Macs with at least 24 GiB of memory. Below 24 GiB, ACE-Step 1.5 runs in stages. The staged 4B LM and YuE2 use 8 bits with at least 16 GiB, otherwise 4 bits. These thresholds are estimates. Override with `--bits 4`, `--bits 8` or `--bits 16`. This is an in-memory choice. It leaves the audio models and files unchanged. ACE-Step 1.0 has no music LM. Use `--backend pytorch` for the Torch path. On Linux with NVIDIA, ACE-Step 1.5 can automatically use an installed vLLM profile with at least 24 GiB of available GPU memory and no explicit device or staging override. Otherwise it uses Transformers. The built-in C++ backend is specific to Flash. [audio.cpp](AUDIOCPP.md) is a separate backend for compatible GGUF models. See the [model guide](MODELS.md) to choose by task.
 
 All backends read one models directory: the saved setting, otherwise `models/` in a source checkout or `~/.local/share/acemusic/models/` in a package installation. `--models` overrides it. You can also set it from the page, under the directory settings.
 
@@ -216,3 +216,11 @@ MLX and PyTorch/vLLM also accept individual `--target`, `--drafter`, `--dit` and
 | `gguf/` | the converted files for the C++ backend |
 
 On Apple silicon, MLX uses the full `drafter/`. On NVIDIA, the default vLLM configuration generates songs with the language model alone. To enable optional drafting, run `acemusic setup --with-drafter`. Setup prepares the music vocabulary locally from the full drafter and enables it for the matching language model at the next automatic service start. The reviewed release supplies the BF16 drafter in `drafter/` for these target precisions.
+
+## LoRA
+
+Choose **LoRA ＋** beside the running model. Browse the community on Hugging Face, download a matching adapter, then paste the absolute path to its `.safetensors` file or PEFT folder on the service machine. Flash and YuE2 use LM adapters. ACE-Step 1.0 and 1.5 use DiT adapters. Match the 1.5 size and variant.
+
+One standard linear LoRA is active at a time. Strength defaults to 1 and must be above 0 and at most 2. Loading and unloading restart the service. Changing models clears the adapter. Songs keep their LoRA label and strength. To resume, restore the same weights and strength.
+
+For a command-line launch, use `acemusic service start --lora /path/to/style.safetensors --lora-scale 0.75`. Restart from the command line to change that choice. Flash on C++ also needs the Python `gguf` package.

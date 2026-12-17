@@ -61,7 +61,7 @@ def is_instrumental_lyric(value: Any) -> bool:
     return True
 
 
-def prepare_user_prompt(caption: str, lyrics: str) -> str:
+def prepare_user_prompt(caption: str, lyrics: str, *, strict: bool = False) -> str:
     caption = caption.lstrip("\ufeff").strip()
     if not caption:
         raise ValueError("LM caption cannot be empty")
@@ -69,7 +69,16 @@ def prepare_user_prompt(caption: str, lyrics: str) -> str:
     normalized_lyrics = "\n".join(line.strip() for line in normalized_lyrics.splitlines())
     if is_instrumental_lyric(normalized_lyrics):
         normalized_lyrics = "[Instrumental]"
-    return f"# Caption\n{caption}\n\n# Lyric\n{normalized_lyrics}\n"[:4096]
+    prompt = f"# Caption\n{caption}\n\n# Lyric\n{normalized_lyrics}\n"
+    # The prompt is cut at 4096 characters; strict callers refuse to lose lyrics that way.
+    if strict and len(prompt) > 4096:
+        raise ValueError("The description and lyrics must fit 4096 characters with their headings")
+    return prompt[:4096]
+
+
+def plan_language_text(language: str) -> str:
+    """One language code as the plan's YAML reads it back: "no" must stay a string, not False."""
+    return yaml.safe_dump({"language": language}, allow_unicode=True).removeprefix("language: ").rstrip("\n")
 
 
 def build_chat_prompt(user_prompt: str, *, system_prompt: str = SYSTEM_PROMPT) -> str:
@@ -207,16 +216,31 @@ def replace_cot_field(cot_text: str, key: str, value: str) -> str:
     start = cot_text.index("<think>") + len("<think>")
     end = cot_text.index("</think>", start)
     body = cot_text[start:end]
-    node = yaml.compose(body)
+    try:
+        node = yaml.compose(body)
+    except yaml.YAMLError as error:
+        # A ValueError, so the plan stage retries as it does for any malformed plan.
+        raise ValueError(f"CoT is not valid YAML: {error}") from error
     if not isinstance(node, yaml.MappingNode):
         raise TypeError("CoT YAML must be a mapping")
-    matches = [v for k, v in node.value if k.value == key]
+    matches = [(k, v) for k, v in node.value if k.value == key]
     if len(matches) > 1:
         raise ValueError(f"CoT YAML has duplicate {key} fields")
     if matches:
-        field = matches[0]
-        return cot_text[: start + field.start_mark.index] + value + cot_text[start + field.end_mark.index :]
+        # Replace the whole `key: value` span. An empty value has no space after the colon,
+        # and a block scalar's span ends with its line break; both must survive the splice.
+        name, field = matches[0]
+        begin, finish = start + name.start_mark.index, start + field.end_mark.index
+        line_break = "\n" if cot_text[begin:finish].endswith("\n") else ""
+        return cot_text[:begin] + f"{key}: {value}{line_break}" + cot_text[finish:]
     return cot_text[:end].rstrip() + f"\n{key}: {value}\n" + cot_text[end:]
+
+
+def replace_cot_caption(cot_text: str, caption: str) -> str:
+    """Put a given description in the plan, wrapped as the model writes it (PyYAML's dump)."""
+
+    dumped = yaml.safe_dump({"caption": caption}, allow_unicode=True, sort_keys=False)
+    return replace_cot_field(cot_text, "caption", dumped[len("caption: ") :].rstrip("\n"))
 
 
 def replace_cot_duration(cot_text: str, duration_seconds: float, *, units_per_second: int) -> str:

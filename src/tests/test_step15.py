@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -87,17 +88,38 @@ class Step15CodesTest(unittest.TestCase):
         engine.generate.return_value = [SimpleNamespace(outputs=[SimpleNamespace(token_ids=[3, 4])])]
         vllm = SimpleNamespace(LLM=Mock(return_value=engine), SamplingParams=Mock())
         args = SimpleNamespace(lm=Path("local"), seed=1, backend="vllm")
-        with patch.dict(sys.modules, vllm=vllm):
+        with patch.dict(sys.modules, vllm=vllm), patch.dict(os.environ):
             ids = step15.sample(args, [11, 22], range(3, 7), 2)
         self.assertEqual(ids, [3, 4])
         engine.generate.assert_called_once_with(
             [{"prompt_token_ids": [11, 22]}], vllm.SamplingParams.return_value, use_tqdm=False
         )
         params = vllm.SamplingParams.call_args.kwargs
-        self.assertEqual(params["allowed_token_ids"], [3, 4, 5, 6])
+        self.assertNotIn("allowed_token_ids", params)
+        self.assertEqual(params["extra_args"], {"ace_audio_range": [3, 7]})
+        self.assertEqual(vllm.LLM.call_args.kwargs["max_num_seqs"], 1)
+        self.assertEqual(
+            vllm.LLM.call_args.kwargs["logits_processors"], ["acemusic.backend.step15.vocab:AudioCodebook"]
+        )
         self.assertEqual(params["max_tokens"], 2)
         self.assertFalse(params["detokenize"])
         self.assertNotIn("cfg_scale", params)
+
+    def test_vllm_codebook_excludes_padding_and_resets_before_duration(self):
+        interface = "vllm.v1.worker.gpu.sample.logits_processor.interface"
+        with patch.dict(sys.modules, {interface: SimpleNamespace(LogitsProcessor=object)}):
+            from acemusic.backend.step15.vocab import AudioCodebook
+
+            processor = AudioCodebook()
+            scores = np.zeros((1, 217204))
+            request = SimpleNamespace(extra_args={"ace_audio_range": [151669, 215669]})
+            self.assertTrue(processor.add_request(0, request))
+            actual = processor.apply(scores.copy(), None)
+            expected = step15.AudioOnly(range(151669, 215669))(None, scores.copy())
+            np.testing.assert_array_equal(actual, expected)
+            self.assertEqual(np.isfinite(actual).sum(), 64000)
+            self.assertFalse(processor.add_request(0, SimpleNamespace(extra_args=None)))
+            self.assertTrue(np.isfinite(processor.apply(scores, None)).all())
 
     def test_formats_are_not_interchangeable_even_when_ids_fit(self):
         data = dict(format=step15.FORMAT, metadata={"duration": 12}, codes=[0, 63999] * 30)

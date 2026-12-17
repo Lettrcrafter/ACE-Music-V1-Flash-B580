@@ -1,5 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! A small native shell around the same page served to browser users.
+mod audio_catalog;
+mod audio_engine;
+mod audio_models;
 mod download;
 mod launch;
 mod menu_text;
@@ -51,7 +54,9 @@ fn open_studio(
     }
     // The page shows the desktop's own settings when it knows it is in the desktop.
     let mut url = state.url.clone();
-    url.query_pairs_mut().append_pair("client", "desktop");
+    url.query_pairs_mut()
+        .append_pair("client", "desktop")
+        .append_pair("save_inputs", "1");
     if let Some(language) = language.filter(|code| menu_text::supported(code)) {
         url.query_pairs_mut().append_pair("lang", &language);
     }
@@ -142,6 +147,11 @@ fn build_menus(app: &AppHandle, labels: &HashMap<String, String>) -> tauri::Resu
 /// Carry only known selections to Setup. The user still reviews the plan and starts the download.
 fn setup_target(url: &tauri::Url) -> String {
     let choices: HashMap<_, _> = url.query_pairs().into_owned().collect();
+    if let Some(task) = choices.get("task")
+        && matches!(task.as_str(), "music" | "tts" | "sfx")
+    {
+        return format!("?task={task}#models");
+    }
     if let (Some(lm), Some(dit)) = (choices.get("step_lm"), choices.get("step_dit"))
         && acemusic::addons::Step15::new(lm, &[dit]).is_ok()
     {
@@ -231,14 +241,18 @@ fn inspect_models(
     window: tauri::WebviewWindow,
     path: String,
     precision: Option<String>,
-) -> Result<acemusic::models::Inspection, String> {
+) -> Result<serde_json::Value, String> {
     require_launcher(&window)?;
-    Ok(acemusic::models::inspect(
-        std::path::Path::new(path.trim()),
+    let root = std::path::Path::new(path.trim());
+    let mut result = serde_json::json!(acemusic::models::inspect(
+        root,
         precision
             .as_deref()
             .and_then(acemusic::plan::Precision::parse),
-    ))
+    ));
+    result["audiocpp"] = serde_json::json!(audio_models::installed(root));
+    result["audio_engine_ready"] = serde_json::json!(audio_engine::ready());
+    Ok(result)
 }
 
 /// The native folder dialog. Async: the dialog must not block the window's thread.
@@ -377,6 +391,7 @@ fn main() {
             let origin = launcher.url.origin();
             app.manage(launcher);
             app.manage(download::LastDownload::default());
+            app.manage(update::Pending::default());
             app.manage(Arc::new(models::Downloads::default()));
             // The language chosen on the setup page, else the system's.
             let saved = acemusic::settings::read()[menu_text::SETTING]
@@ -407,6 +422,7 @@ fn main() {
             app.manage(Current(Mutex::new(labels)));
             let handle = app.handle().clone();
             let downloads = app.handle().clone();
+            let exports = downloads.clone();
             let download_origin = origin.clone();
             let links = app.handle().clone();
             let setup = app.handle().clone();
@@ -420,6 +436,18 @@ fn main() {
                 // The shell does not use native file drops.
                 .disable_drag_drop_handler()
                 .on_navigation(move |url| {
+                    // The service encodes audio before returning any headers. Stop the
+                    // navigation here so a cancelled Save As never starts an export.
+                    if let Some((source, name)) = download::audio_export(url, &origin) {
+                        download::save(exports.clone(), download::Source::Service(source), name);
+                        return false;
+                    }
+                    if url.origin() == origin && url.path() == download::INPUTS_PATH {
+                        if let Some((source, name)) = download::inputs_export(url, &origin) {
+                            download::save(exports.clone(), source, name);
+                        }
+                        return false;
+                    }
                     // The HTTP page can navigate back to setup. Only the bundled
                     // launcher may call native download or installation commands.
                     if url.origin() == origin && url.path() == "/__desktop/setup" {
@@ -458,20 +486,29 @@ fn main() {
                         if url.origin() != download_origin {
                             return false;
                         }
+                        // A page from an older service may still create blob links.
+                        // Only the originating WebView can read their contents.
+                        if url.scheme() == "blob" {
+                            return true;
+                        }
                         let name = destination
                             .file_name()
                             .and_then(|s| s.to_str())
                             .unwrap_or("download");
                         // The WebView callback may run on the UI thread. Cancel
                         // its download and save through a worker after Save As.
-                        download::save(downloads.clone(), url, name.to_owned());
+                        download::save(
+                            downloads.clone(),
+                            download::Source::Service(url),
+                            name.to_owned(),
+                        );
                         false
                     }
                     tauri::webview::DownloadEvent::Finished { .. } => true,
                     _ => true,
                 })
                 .build()?;
-            update::check(app.handle(), update::Trigger::Start);
+            update::watch(app.handle());
             Ok(())
         })
         .on_menu_event(|app, event| match event.id().as_ref() {
@@ -515,6 +552,12 @@ fn main() {
             }
             _ => {}
         })
-        .run(tauri::generate_context!())
-        .expect("Could not start ACE Music desktop");
+        .build(tauri::generate_context!())
+        .expect("Could not start ACE Music desktop")
+        .run(|app, event| {
+            // A release downloaded and left for later is installed as the client quits.
+            if let tauri::RunEvent::Exit = event {
+                update::install_on_exit(app);
+            }
+        });
 }

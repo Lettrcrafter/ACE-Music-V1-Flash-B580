@@ -147,6 +147,9 @@ def load_audio(root, dit, device_name, *, vae="official"):
         from .weights import load_original
 
         pipe = load_original(root, dtype, vae=vae)
+    from ...lora import merge_torch
+
+    merge_torch("ace-step-1.5", pipe.transformer)
     pipe.to(device)
     if pipe.sample_rate != SAMPLE_RATE or pipe.latents_per_second != RATE * 5:
         raise ValueError("Incompatible VAE geometry")

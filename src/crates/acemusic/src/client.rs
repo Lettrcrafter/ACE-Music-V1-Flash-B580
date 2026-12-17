@@ -221,6 +221,7 @@ impl<'a> Client<'a> {
             "export" => self.export(),
             "upload" => self.upload(),
             "edit" => self.edit(),
+            "plan" => self.plan(),
             "sheetsage2" => self.sheetsage2(),
             _ => bail!("Unknown command {name}"),
         }

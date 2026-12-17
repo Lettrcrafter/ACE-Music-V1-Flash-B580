@@ -81,6 +81,9 @@ class Audio(Weights):
         self.params = recipe(path, dit)
         values, config = load_weights(path)
         super().__init__({key: w.astype(mx.bfloat16) for key, w in values.items()})
+        from ..mlx.lora import merge
+
+        merge("ace-step-1.5", self.w)
         self.layers = json.loads(config.read_text())["layer_types"]
         text = root / "Qwen3-Embedding-0.6B"
         self.tokenizer = AutoTokenizer.from_pretrained(text, local_files_only=True)

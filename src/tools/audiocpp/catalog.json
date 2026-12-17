@@ -1,0 +1,51 @@
+{
+  "flash-f16": {
+    "recipe": {
+      "family": "ace_music",
+      "kind": "music",
+      "mode": "streaming"
+    },
+    "url": "https://huggingface.co/audio-cpp/ACE-Music-V1-Flash-GGUF/resolve/992ec990d757354e82d0854ef2a00e7950a8c6c6/ace-music-v1-flash-f16.gguf",
+    "sha256": "cc6ab39500275742269dd358fd52e9b02daf8dd08facd5465b8a8ee8ff0efb86",
+    "size": 10301629120
+  },
+  "flash-q4": {
+    "recipe": {
+      "family": "ace_music",
+      "kind": "music",
+      "mode": "streaming"
+    },
+    "url": "https://huggingface.co/audio-cpp/ACE-Music-V1-Flash-GGUF/resolve/992ec990d757354e82d0854ef2a00e7950a8c6c6/ace-music-v1-flash-q4_0.gguf",
+    "sha256": "6c29a9a25f1f4f4d303f36437f0a7055d4ecffcedb7d6a8885d61370fb66b9b3",
+    "size": 4889678528
+  },
+  "flash-q8": {
+    "recipe": {
+      "family": "ace_music",
+      "kind": "music",
+      "mode": "streaming"
+    },
+    "url": "https://huggingface.co/audio-cpp/ACE-Music-V1-Flash-GGUF/resolve/992ec990d757354e82d0854ef2a00e7950a8c6c6/ace-music-v1-flash-q8_0.gguf",
+    "sha256": "ba4214d5165a7868c36971936d96da79d521d120c6bbadaa79bf7952400ea485",
+    "size": 6772986560
+  },
+  "moss-sfx": {
+    "recipe": {
+      "family": "moss_soundeffect",
+      "kind": "sfx"
+    },
+    "url": "https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/d10b30545a7488e023baf7e34833c26a431734d7/MOSS-SoundEffect-v2-GGUF/moss-soundeffect-v2-q8_0.gguf",
+    "sha256": "99feab80176e5fdd178aa005fa5e4079f8f6a8c45e576b8c4b48f26981ce63a1",
+    "size": 4001175520
+  },
+  "supertonic": {
+    "recipe": {
+      "family": "supertonic",
+      "kind": "tts",
+      "backend": "cpu"
+    },
+    "url": "https://huggingface.co/audio-cpp/audio.cpp-gguf/resolve/d10b30545a7488e023baf7e34833c26a431734d7/Supertonic-3-GGUF/supertonic-3-q8_0.gguf",
+    "sha256": "9edd05cf92feab49c6b29721d14c86566459dca7f4a6eeb99306372cdce03697",
+    "size": 454076228
+  }
+}

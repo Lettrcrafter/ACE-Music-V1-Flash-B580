@@ -9,6 +9,7 @@ This guide goes through the commands by task. Every option of every command is i
 - [Before the first song](#before-the-first-song)
 - [Make a song](#make-a-song)
 - [Lyrics, length and seed](#lyrics-length-and-seed)
+- [Edit the plan](#edit-the-plan)
 - [Examples and saved prompts](#examples-and-saved-prompts)
 - [The library](#the-library)
 - [Save audio](#save-audio)
@@ -82,6 +83,26 @@ Coffee steam and an open door
 [Chorus]
 Stay a little longer
 ```
+
+## Edit the plan
+
+Before any music, the model writes a plan: description, tempo, key, metre, length and language. The music tokens and the DiT follow the plan, so editing it changes the song without changing your prompt.
+
+```sh
+acemusic plan "warm R&B, female vocal" --lyrics-file words.txt --seed 42 -o song.plan.yaml
+# edit song.plan.yaml, then
+acemusic run "warm R&B, female vocal" --lyrics-file words.txt --seed 42 --plan song.plan.yaml -o song.flac
+```
+
+| Option | Meaning |
+| --- | --- |
+| `acemusic plan … -o FILE` | Writes only the plan, one `field: value` line each. It still adds a library entry with no audio. With `--score` or `--cover` it also reads that score. |
+| `acemusic plan --from ID` | Writes the plan of a song already made; generates nothing |
+| `--plan FILE` | Fixes the file's fields. Delete a line to let the model choose that field; lines starting with `#` are comments. `--duration` given as well wins over the file's. |
+| `--plan-caption TEXT`, `--plan-caption-file FILE` | Replaces only the plan's description. Cannot be combined with `--plan`, which carries its own. |
+| `--plan-caption-prompt` | After the plan, the score and music stages also read the edited description in place of the one you gave `run`. Off by default. |
+
+The fields are `bpm`, `caption`, `duration`, `keyscale` (like `B♭ minor` or `F# major`), `language` (one code such as `en`) and `timesignature` (the beats per bar, such as `4`). A long description can crowd out the tempo, key and length in the DiT's 512-token text input; keep it to a few sentences.
 
 ## Examples and saved prompts
 

@@ -61,6 +61,7 @@ jobs:
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             /src/tools/plan_desktop_ci.py
+            /src/tools/build_desktop.py
             /src/tests/__init__.py
             /src/tests/test_desktop_ci.py
       - name: Check change classification
@@ -180,6 +181,20 @@ jobs:
         if: contains(matrix.tasks, 'package-desktop') && steps.tauri.outputs.cache-hit != 'true'
         run: cargo install tauri-cli --version "=$TAURI_CLI_VERSION" --locked
 
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows' && contains(matrix.tasks, 'package-desktop')
+      - name: Build the pinned audio.cpp catalog and standalone engine
+        if: contains(matrix.tasks, 'package-desktop')
+        run: |
+          python -m pip install ninja
+          backend=cpu
+          if [[ "$RUNNER_OS" == macOS ]]; then backend=metal; fi
+          python src/tools/audiocpp/install.py --backend "$backend" --portable --jobs 3 --output engine-stage
+          # Catch missing runtime libraries before publishing an unusable engine.
+          mkdir engine-check
+          cp "engine-stage/audiocpp_server$SUFFIX" engine-check/
+          "engine-check/audiocpp_server$SUFFIX" --help
+
       - name: Build selected desktop installers
         if: contains(matrix.tasks, 'package-desktop')
         env:
@@ -208,7 +223,21 @@ jobs:
           SIGN_TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           SIGN_TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
-          options=()
+          # Git Bash puts /usr/bin/link.exe ahead of MSVC after msvc-dev-cmd.
+          # Use the linker next to cl.exe for both Rust build scripts and the app.
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            compiler=$(command -v cl.exe)
+            msvc_bin=$(dirname "$compiler")
+            test -x "$msvc_bin/link.exe"
+            export PATH="$msvc_bin:$PATH"
+          fi
+          # Only tags have public asset URLs. Trial installers work without the CI workspace.
+          options=(--audiocpp-dir engine-stage)
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            options+=(--audiocpp-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME")
+          else
+            options+=(--audiocpp-bundled)
+          fi
           if [[ "$ONLINE_WEBVIEW" == true ]]; then options+=(--online-webview); fi
           # Export a signing variable only when its secret is set: Tauri treats an empty
           # APPLE_CERTIFICATE as present and would fail to import it.
@@ -237,6 +266,13 @@ jobs:
           for signature in "$bundle"/*/*.sig; do
             cp "$signature" "${signature%.sig}" dist-updater/
           done
+
+      - uses: actions/upload-artifact@v4
+        if: startsWith(github.ref, 'refs/tags/v') && contains(matrix.tasks, 'package-desktop')
+        with:
+          name: engine-${{ matrix.target }}
+          path: src/desktop/src-tauri/target/${{ matrix.target }}/engine/audio-*.gz
+          if-no-files-found: error
 
       - name: Package standalone CLI
         if: contains(matrix.tasks, 'package-cli')
@@ -352,6 +388,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          for platform in metal-arm64 cpu-linux-x64 cpu-windows-x64; do
+            test "$(find packages -maxdepth 1 -name "audio-$platform-*.gz" -size +0c | wc -l)" = 1
+          done
           # Folders (an unpacked macOS .app) are not release files.
           mapfile -t files < <(find packages -maxdepth 1 -type f)
           assets=(src/tools/install.sh src/tools/install.ps1 "${files[@]}")
@@ -366,7 +405,9 @@ jobs:
               cp "$file" "$RUNNER_TEMP/replacements/${name// /.}"
             done
             find "$RUNNER_TEMP/replacements" -type f -printf '%f\n' | sort > "$RUNNER_TEMP/built"
-            diff -u "$RUNNER_TEMP/published" "$RUNNER_TEMP/built"
+            # Leave earlier content-addressed engines available to existing clients.
+            engine='^audio-(metal-arm64|cpu-(windows|linux)-x64)-[0-9a-f]{64}\.gz$'
+            diff -u <(grep -Ev "$engine" "$RUNNER_TEMP/published") <(grep -Ev "$engine" "$RUNNER_TEMP/built")
             gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "$RUNNER_TEMP/replacements/"*
           else
             gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes --latest "${assets[@]}"

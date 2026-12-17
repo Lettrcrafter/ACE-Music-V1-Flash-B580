@@ -25,6 +25,8 @@ pub struct Flags {
     pub staged: bool,
     pub kv_cache: bool,
     pub gpu_memory_utilization: bool,
+    /// An explicit audio or language model device uses the caller's CUDA numbering.
+    pub explicit_device: bool,
     /// A backend, worker commands or a proxy that the plan does not describe.
     pub other_runtime: bool,
 }
@@ -159,19 +161,24 @@ pub fn decide(
         || flags.other_runtime
         || environment("ACEMUSIC_AUTO_CONFIG").as_deref() == Some("0")
         || (recommended.is_none() && mode != "manual");
+    // The page's precision switch remains a user choice when hardware tuning is off.
+    // Keep explicit CLI settings and unrelated backends out of this selection.
+    let mlx = recommended
+        .as_ref()
+        .is_some_and(|plan| plan.runtime == Runtime::Mlx);
+    let saved_bits = flags.mlx_bits.filter(|bits| mlx_precision(*bits).is_some());
+    let width = if mlx && !flags.other_runtime && !flags.bits {
+        acemusic::models::flash_mlx_width(models, saved_bits, flags.target.is_some())
+            .filter(|bits| saved_bits.is_some() || *bits != 4)
+    } else {
+        None
+    };
+    if let Some(bits) = width {
+        launch.arguments.extend(["--bits".into(), bits.to_string()]);
+    }
     if off {
-        // Do not apply saved tuning when automatic configuration is disabled.
-        // An 8-bit-only folder still needs its width to locate the checkpoint.
-        if !flags.other_runtime
-            && !flags.bits
-            && flags.target.is_none()
-            && recommended
-                .as_ref()
-                .is_some_and(|plan| plan.runtime == Runtime::Mlx)
-            && acemusic::models::mlx_width(models, None) == Some(8)
-        {
-            launch.arguments.extend(["--bits".into(), "8".into()]);
-            report["applied"]["precision"] = json!("int8");
+        if let Some(precision) = width.and_then(mlx_precision) {
+            report["applied"]["precision"] = json!(precision.name());
         }
         launch.report = report;
         return launch;
@@ -203,31 +210,17 @@ pub fn decide(
     let with_drafter = chosen["with_drafter"].as_bool();
     let mut applied = serde_json::Map::new();
 
-    if recommended
-        .as_ref()
-        .is_some_and(|plan| plan.runtime == Runtime::Mlx)
-    {
-        // An explicit target or --bits always wins. If a different folder
-        // only has another width, use it for this launch and keep the preference.
-        let saved = flags.mlx_bits.filter(|bits| mlx_precision(*bits).is_some());
-        let resolved = if flags.target.is_some() {
-            saved
-        } else {
-            acemusic::models::mlx_width(models, saved).or(saved)
-        };
-        if !flags.bits
-            && let Some(bits) = resolved
-            && (saved.is_some() || bits != 4)
+    if mlx {
+        if let Some(bits) = width
             && let Some(precision) = mlx_precision(bits)
         {
-            if let Some(wanted) = saved
+            if let Some(wanted) = saved_bits
                 && wanted != bits
             {
                 notes.push(format!(
                     "No {wanted}-bit MLX weights in this folder. Loading {bits}-bit."
                 ));
             }
-            launch.arguments.extend(["--bits".into(), bits.to_string()]);
             applied.insert("precision".into(), json!(precision.name()));
         }
         launch.staged = flags.staged || chosen["staged"].as_bool().unwrap_or(false);
@@ -336,6 +329,24 @@ pub fn decide(
         launch.report = report;
         return launch;
     }
+    // Both workers default to CUDA device zero. Present the planned card as device
+    // zero to the executor and its children without changing the service environment.
+    if !flags.explicit_device
+        && environment("CUDA_VISIBLE_DEVICES").is_none()
+        && hardware
+            .gpus
+            .iter()
+            .filter(|gpu| gpu.vendor == "nvidia")
+            .count()
+            > 1
+        && let Some(gpu) = hardware.gpu()
+        && let Some(uuid) = &gpu.cuda_uuid
+    {
+        launch
+            .environment
+            .push(("CUDA_VISIBLE_DEVICES".into(), uuid.clone()));
+        applied.insert("gpu_index".into(), json!(gpu.index));
+    }
     let mut target = flags.target.clone().unwrap_or_else(|| models.join("lm"));
     if flags.target.is_none() {
         let wanted = flags
@@ -430,8 +441,9 @@ pub fn decide(
         let effective = match environment(variable) {
             Some(value) => value == "1",
             None => {
-                if wanted {
-                    set(variable, "1".into(), &mut launch);
+                // CUDA decodes in FP16 by default. An explicit opt-out needs a zero.
+                if wanted || (field == "decoder_half" && chosen[field] == false) {
+                    set(variable, if wanted { "1" } else { "0" }.into(), &mut launch);
                 }
                 wanted
             }
@@ -559,6 +571,7 @@ mod tests {
                 family,
                 total_bytes: gib << 30,
                 free_bytes: None,
+                cuda_uuid: None,
                 driver: None,
             }],
             simulated: false,
@@ -600,6 +613,7 @@ mod tests {
                 family: Family::Unknown,
                 total_bytes: 80 << 30,
                 free_bytes: None,
+                cuda_uuid: None,
                 driver: None,
             }],
             simulated: false,
@@ -747,6 +761,32 @@ mod tests {
     }
 
     #[test]
+    fn nvidia_decoder_precision_matches_the_launch_report() {
+        let root = models(&["lm", "lm-int8"]);
+        let key = "ACEMUSIC_DECODER_HALF";
+        for gib in [16, 24] {
+            let decide_for = |saved: Value, override_value: Option<&str>| {
+                decide(
+                    &computer(gib, Family::Ada),
+                    &Flags::default(),
+                    &saved,
+                    &root,
+                    &|name| override_value.filter(|_| name == key).map(str::to_owned),
+                )
+            };
+            let auto = decide_for(json!({}), None);
+            assert_eq!(auto.report["applied"]["decoder_half"], true);
+            let saved = json!({"mode": "manual", "decoder_half": false});
+            let manual = decide_for(saved.clone(), None);
+            assert_eq!(variable(&manual, key), Some("0"));
+            assert_eq!(manual.report["applied"]["decoder_half"], false);
+            let overridden = decide_for(saved, Some("1"));
+            assert_eq!(variable(&overridden, key), None);
+            assert_eq!(overridden.report["applied"]["decoder_half"], true);
+        }
+    }
+
+    #[test]
     fn a_large_gpu_gets_no_memory_switches() {
         let root = models(&["lm"]);
         let launch = decide(
@@ -781,6 +821,80 @@ mod tests {
         );
         assert!(launch.staged);
         assert_eq!(launch.report["applied"]["precision"], "int4");
+    }
+
+    #[test]
+    fn windows_turing_8gb_defaults_to_staged_but_respects_manual_streaming() {
+        let root = models(&["lm-int4"]);
+        let mut hardware = computer(8, Family::Turing);
+        let launch = |machine: &Hardware, saved: Value| {
+            decide(machine, &Flags::default(), &saved, &root, &|_| None)
+        };
+        let auto = launch(&hardware, json!({}));
+        assert!(auto.staged);
+        assert_eq!(auto.report["applied"]["precision"], "int4");
+        assert_eq!(variable(&auto, "ACEMUSIC_LOW_VRAM"), Some("1"));
+        assert!(!launch(&hardware, json!({"mode":"manual", "staged":false})).staged);
+        hardware.os = "linux";
+        assert!(!launch(&hardware, json!({})).staged);
+        assert!(!launch(&computer(8, Family::Ampere), json!({})).staged);
+        assert!(!launch(&computer(10, Family::Turing), json!({})).staged);
+    }
+
+    #[test]
+    fn cuda_workers_use_the_planned_card_even_when_device_orders_differ() {
+        let root = models(&["lm-int8"]);
+        let mut hardware = computer(16, Family::Blackwell);
+        // Deliberately list the planned card first, with a nonzero NVML index.
+        let uuid = "GPU-12345678-abcd-4321-abcd-000000000001";
+        hardware.gpus = acemusic::hardware::parse_nvidia_smi(&format!(
+            "1, RTX 5060 Ti, 16384, 15000, 610.47, {uuid}\n\
+             0, RTX 3060 Ti, 8192, 7000, 610.47, GPU-12345678-abcd-4321-abcd-000000000002"
+        ));
+        let mask = "CUDA_VISIBLE_DEVICES";
+        let launch = |machine: &Hardware, flags: &Flags, saved: Value, visible: Option<&str>| {
+            decide(machine, flags, &saved, &root, &|name| {
+                visible.filter(|_| name == mask).map(str::to_owned)
+            })
+        };
+        let flags = Flags::default();
+        let auto = launch(&hardware, &flags, json!({}), None);
+        assert_eq!(variable(&auto, mask), Some(uuid));
+        assert_eq!(auto.report["applied"]["gpu_index"], 1);
+        assert!(!auto.report.to_string().contains(uuid));
+        for custom in [
+            Flags {
+                explicit_device: true,
+                ..Flags::default()
+            },
+            Flags {
+                other_runtime: true,
+                ..Flags::default()
+            },
+        ] {
+            assert_eq!(
+                variable(&launch(&hardware, &custom, json!({}), None), mask),
+                None
+            );
+        }
+        for given in ["", "0", "1,0", uuid] {
+            let overridden = launch(&hardware, &flags, json!({}), Some(given));
+            assert_eq!(variable(&overridden, mask), None);
+        }
+        let off = launch(&hardware, &flags, json!({"mode":"off"}), None);
+        assert_eq!(variable(&off, mask), None);
+        // Missing identifiers must leave CUDA selection untouched.
+        let identifier = hardware.gpus[0].cuda_uuid.take();
+        assert_eq!(
+            variable(&launch(&hardware, &flags, json!({}), None), mask),
+            None
+        );
+        hardware.gpus[0].cuda_uuid = identifier;
+        hardware.gpus.pop();
+        assert_eq!(
+            variable(&launch(&hardware, &flags, json!({}), None), mask),
+            None
+        );
     }
 
     #[test]
@@ -906,6 +1020,7 @@ mod tests {
                 family: Family::Unknown,
                 total_bytes: 16 << 30,
                 free_bytes: None,
+                cuda_uuid: None,
                 driver: None,
             }],
             simulated: false,
@@ -986,14 +1101,43 @@ mod tests {
                 &directory,
                 &|_| None,
             );
-            assert_eq!(
-                argument(&off, "--bits"),
-                (names == ["lm-mlx-8bit"]).then_some("8")
-            );
+            assert_eq!(argument(&off, "--bits"), Some(expected));
+            let env_off = decide(&mac("Apple M2"), &flags, &json!({}), &directory, &|name| {
+                (name == "ACEMUSIC_AUTO_CONFIG").then(|| "0".into())
+            });
+            assert_eq!(argument(&env_off, "--bits"), Some(expected));
             flags.bits = true;
             assert_eq!(argument(&choose(&flags), "--bits"), None);
+            let explicit = decide(
+                &mac("Apple M2"),
+                &flags,
+                &json!({"mode":"off"}),
+                &directory,
+                &|_| None,
+            );
+            assert_eq!(argument(&explicit, "--bits"), None);
             std::fs::remove_dir_all(directory).unwrap();
         }
+        let off = json!({"mode":"off"});
+        let other = Flags {
+            other_runtime: true,
+            mlx_bits: Some(8),
+            ..Flags::default()
+        };
+        assert!(
+            decide(&mac("Apple M2"), &other, &off, &root, &|_| None)
+                .arguments
+                .is_empty()
+        );
+        let invalid = Flags {
+            mlx_bits: Some(3),
+            ..Flags::default()
+        };
+        assert!(
+            decide(&mac("Apple M2"), &invalid, &off, &root, &|_| None)
+                .arguments
+                .is_empty()
+        );
     }
 
     #[test]

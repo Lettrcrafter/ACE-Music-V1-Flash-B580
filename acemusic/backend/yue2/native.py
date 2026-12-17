@@ -93,18 +93,32 @@ class NativePipeline(WholeSong):
         enable_gpu_compatibility()
         root = args.models / "yue2"
         load_yue2(root)
+        import torch
         from yue2.pipeline import YuE2Pipeline
         from yue2.protocol import GenerationConfig
 
         target_device = args.audio_device or default_gpu_device()
+        cuda = torch.cuda.is_available() if target_device == "auto" else str(target_device).split(":")[0] == "cuda"
+        # YuE2 0.1.5's CUDA graph checks the ATen schema, which is present even
+        # on builds without the kernel. Eager decoding uses SDPA on the same GPU.
+        backend = "torch"
+        if cuda and not torch.backends.cuda.is_flash_attention_available():
+            backend = "torch-eager"
+
         self.pipe = YuE2Pipeline(
             root,
             root / "vae",
             device=target_device,
+            backend=backend,
             generation_config=GenerationConfig(ode_steps=16),
             progress=False,
         )
         self.device = str(self.pipe.device)
+        if getattr(args, "lora", None):
+            from ...lora import merge_torch
+
+            # The pinned YuE2 wheel lazily creates one shared AR/NAR model.
+            merge_torch(MODEL, self.pipe._load_model())
 
     def close(self):
         self.pipe.close()

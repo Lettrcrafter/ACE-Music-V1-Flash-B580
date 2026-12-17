@@ -123,6 +123,11 @@ class StepPipeline(WholeSong):
             if self.backend == "vllm":
                 raise ValueError("Staged generation requires Transformers")
             step15.recipe(step15.audio_path(self.root, self.dit), self.dit)
+            if getattr(args, "lora", None):
+                # Validate against the actual DiT before confirming a model switch.
+                # Release it again before the LM uses this memory.
+                self.load_audio()
+                self.close()
         else:
             self.load_lm(args)
             self.load_audio()

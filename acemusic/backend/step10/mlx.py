@@ -269,6 +269,9 @@ class Pipeline(WholeSong):
         self.lyrics = Tokenizer.from_file(str(Path(__file__).with_name("vocab.json")))
         self.encoder = Text({k: w.astype(mx.bfloat16) for k, w in tensors(root / "umt5-base").items()})
         self.dit = Transformer({k: w.astype(mx.bfloat16) for k, w in tensors(root / "ace_step_transformer").items()})
+        from ..mlx.lora import merge
+
+        merge("ace-step-1.0", self.dit.w)
         self.dcae = MusicDCAE(
             {k: w.astype(mx.float32) for k, w in tensors(root / "music_dcae_f8c8").items() if k.startswith("decoder.")}
         )

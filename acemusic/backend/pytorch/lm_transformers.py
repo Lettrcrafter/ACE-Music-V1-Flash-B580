@@ -178,7 +178,9 @@ def load_looped_model(checkpoint, *, device, dtype):
     prefix = "model.language_model."
     canonical = {physical: layout.index(physical) for physical in layout}
     state, dropped = {}, []
-    for name, value in weights.items():
+    from ...lora import flash_weights
+
+    for name, value in flash_weights(weights.items()):
         if name.startswith("model.visual."):
             # A checkpoint saved from the multimodal wrapper: this runtime runs the text tower.
             continue

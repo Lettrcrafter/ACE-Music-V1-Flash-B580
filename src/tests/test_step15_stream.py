@@ -152,7 +152,7 @@ class StepStreamTest(unittest.TestCase):
         engine.step.side_effect = step
         with self.assertRaisesRegex(ValueError, "prefix"):
             stream_vllm(engine, {}, Mock(), Mock())
-        engine.abort_request.assert_called_once_with(engine.add_request.call_args.args[0])
+        engine.abort_request.assert_called_once_with([engine.add_request.call_args.args[0]])
 
     def test_reject_missing_extra_and_invalid_music_codes(self):
         for codes in ([2], [1, 3, 4], [True], [-1], [64000], [4.5]):

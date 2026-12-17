@@ -26,6 +26,12 @@ info = dict(
 # Model-switch tests opt in by preparing a fake YuE2 checkpoint.
 if "--yue2" in sys.argv and (out.parent / "fail-yue2").exists():
     info["readiness"] = "failed"
+if "--lora" in sys.argv:
+    path = Path(sys.argv[sys.argv.index("--lora") + 1])
+    if path.stem == "broken":
+        info.update(readiness="failed", lora_error="Incompatible test adapter")
+    else:
+        info["lora"] = dict(name=path.stem, scale=float(sys.argv[sys.argv.index("--lora-scale") + 1]), sha256="abc")
 lock = threading.Lock()
 active = {}
 threads = []
@@ -147,6 +153,8 @@ for line in sys.stdin:
                 group_key=str(data.get("concurrency", 1)),
                 capacity=min(data.get("concurrency", 1), 2),
             )
+            if "lora" in info:
+                result["options"]["lora"] = info["lora"]
             if op == "normalize_next" and result["options"]["seed"] == seed_context["first_seed"]:
                 result["options"]["seed"] += seed_context["index"]
         elif op == "start":

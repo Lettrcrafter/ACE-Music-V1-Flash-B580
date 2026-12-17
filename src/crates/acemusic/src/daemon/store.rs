@@ -112,6 +112,29 @@ pub struct Store {
     progress: HashMap<String, Value>,
 }
 
+/// Rename a song's folder, waiting briefly for files in it to be released.
+///
+/// Windows refuses to move a folder while a file in it is open or mapped: the executor maps
+/// `audio.f32` while it reads a playback range, an export or a cover from it. Those finish
+/// within a second or two, so try again for about three seconds before reporting the error.
+fn rename_when_released(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut attempts = 0;
+    loop {
+        match fs::rename(from, to) {
+            Err(error)
+                if cfg!(windows)
+                    && attempts < 30
+                    && (error.kind() == std::io::ErrorKind::PermissionDenied
+                        || error.raw_os_error() == Some(32)) =>
+            {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            result => return result,
+        }
+    }
+}
+
 /// JSON files are written to a temporary file and then renamed into place.
 /// Sync before replacement so an acknowledged state never names a partially written JSON file.
 pub(super) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
@@ -234,9 +257,9 @@ impl Store {
         let has_source = source.try_exists()?;
         fs::create_dir(&staging)?;
         let result = (|| {
-            fs::rename(&song, &staged_song)?;
+            rename_when_released(&song, &staged_song)?;
             if has_source {
-                fs::rename(&source, &staged_source)?;
+                rename_when_released(&source, &staged_source)?;
             }
             self.put_document("library", library)
         })();
@@ -620,6 +643,34 @@ mod tests {
         assert_eq!(fs::read(source.join("song.flac"))?, b"audio");
         assert!(store.get(&job.id).is_ok());
         assert!(Store::open(&root)?.get(&job.id).is_ok());
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn deleting_waits_for_a_file_in_the_song_to_be_released() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let directory = TestDirectory::new();
+        let root = directory.0.join("versions");
+        let mut store = Store::open(&root)?;
+        let job = job();
+        store.save(&job, vec![])?;
+        let audio = root.join(&job.id).join("audio.f32");
+        fs::write(&audio, [0u8; 16])?;
+        // As while the executor reads a playback range: the file is open and may not be
+        // moved, which keeps Windows from moving its folder.
+        let open = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ
+            .open(&audio)?;
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(open);
+        });
+        store.delete_song(&job.id, &json!({}))?;
+        release.join().unwrap();
+        assert!(!root.join(&job.id).exists());
+        assert!(store.get(&job.id).is_err());
         Ok(())
     }
 

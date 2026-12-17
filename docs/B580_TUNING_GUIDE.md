@@ -1,6 +1,6 @@
 # Intel Arc B580 (Xe2-HPG, 12 GB) — Tuning & Optimization Guide
 
-This guide documents every hardware-level optimization, Windows WDDM VRAM guardrail, and launch mode built into this **Intel Arc B580 (`xpu`) fork of ACE Music v1 Flash (`v0.2.0`)**.
+This guide documents every hardware-level optimization, Windows WDDM VRAM guardrail, and launch mode built into this **Intel Arc B580 (`xpu`) fork of ACE Music v1 Flash (`v0.3.1`)**.
 
 > **TL;DR:** Out of the box on Windows, running ACE Music v1 Flash via the Vulkan (`cpp`) backend hits a **36–38 s per-window audio decoder bottleneck** (`0.50×` real-time on a 90 s song). With our native PyTorch XPU kernels, INT4 NanoVLLM quantization, split-KV/split-vocab attention, and 64-frame chunked XPU audio decoding, an Intel Arc B580 generates **48 kHz lossless stereo songs at up to `2.76×` real-time (`5.57×` faster than Vulkan)** with **zero WDDM shared-RAM spill**—even on full **6 m 30 s (`390 s`)** tracks.
 

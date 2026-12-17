@@ -33,7 +33,7 @@ Moore Threads の GPU には自動構成も `acemusic setup` の経路もあり�
 
 ## インストール
 
-次の 1 行で、`acemusic` プログラム、Python 環境、GPU に合ったモデルをインストールできます。デスクトップクライアントの初回起動時と同じ手順を実行します。
+初回は次の 1 行で、`acemusic` プログラム、Python 環境、GPU に合ったモデルをインストールできます。インストール先に CLI がすでにある場合はプログラムだけを置き換え、実行中のサービス、設定、モデルには手を加えません。
 
 ```sh
 curl -fsSL https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/latest/download/install.sh | sh    # macOS (Apple silicon), Linux (x86-64)
@@ -148,7 +148,7 @@ powershell -ExecutionPolicy Bypass -File src/tools/install.ps1 -Rollback
 
 Apple シリコンでは Flash、ACE-Step 1.0、1.5、YuE2 が同じ MLX 環境を使います。ソースからは `--extra mlx` で導入できます。以下のモデル別 Torch 依存関係は PyTorch 用です。元の重みをそのまま使えるので変換や再取得は不要です。SheetSage2 は専用環境で動作します。
 
-MLX の自動設定では ACE-Step 1.5 の 0.6B LM は 8 ビット、24 GiB 未満では 1.5 を段階的に実行します。4B LM と YuE2 はメモリが 16 GiB 以上なら 8 ビット、それ未満では 4 ビットを使います。メモリの基準は目安です。起動時に `--bits 4`、`--bits 8`、`--bits 16` で指定できます。音声モデルとファイルは変更しません。ACE-Step 1.0 は音楽 LM を使いません。`--backend pytorch` で PyTorch を指定できます。Linux の NVIDIA 環境では空き VRAM が 24 GiB 以上でデバイスや段階読み込みを指定しない場合、1.5 は導入済みの vLLM 環境を自動選択できます。それ以外の PyTorch 環境では Transformers が既定です。C++ と GGUF は Flash 専用です。
+MLX の自動設定では ACE-Step 1.5 の 0.6B LM は 8 ビット、24 GiB 未満では 1.5 を段階的に実行します。4B LM と YuE2 はメモリが 16 GiB 以上なら 8 ビット、それ未満では 4 ビットを使います。メモリの基準は目安です。起動時に `--bits 4`、`--bits 8`、`--bits 16` で指定できます。音声モデルとファイルは変更しません。ACE-Step 1.0 は音楽 LM を使いません。`--backend pytorch` で PyTorch を指定できます。Linux の NVIDIA 環境では空き VRAM が 24 GiB 以上でデバイスや段階読み込みを指定しない場合、1.5 は導入済みの vLLM 環境を自動選択できます。それ以外の PyTorch 環境では Transformers が既定です。内蔵 C++ バックエンドは Flash 専用です。[audio.cpp](AUDIOCPP.md) では他の互換 GGUF モデルも使えます。[モデルの選び方](MODELS.md)をご覧ください。
 
 すべてのバックエンドは、共通のモデルディレクトリを読み込みます。保存済みの設定があればその場所を使い、なければソースのチェックアウトでは `models/`、パッケージ版では `~/.local/share/acemusic/models/` を使います。`--models` で上書きできます。Web ページのフォルダー設定からも変更できます。
 
@@ -219,3 +219,11 @@ MLX と PyTorch/vLLM では、`--target`、`--drafter`、`--dit`、`--decoder` �
 | `gguf/` | C++ バックエンド用に変換したファイル |
 
 Apple siliconでは、MLX が `drafter/` の完全なモデルを使います。NVIDIA では、デフォルトの vLLM 構成は言語モデルだけで曲を生成します。オプションの推測デコードを有効にするには、`acemusic setup --with-drafter` を実行してください。セットアップは、完全なドラフトモデルから音楽用の語彙をローカルで準備し、次回サービスが自動起動するときに、対応する言語モデルで使えるようにします。検証済みのリリースでは、対象の言語モデルの精度に対応する BF16 ドラフトモデルを `drafter/` に用意しています。
+
+## LoRA
+
+実行中のモデルの横にある **LoRA ＋** から Hugging Face のコミュニティを開きます。対応する重みをダウンロードし、サービスを実行するマシン上の `.safetensors` ファイルまたは PEFT フォルダーの絶対パスを貼り付けます。Flash と YuE2 には LM 用、ACE-Step 1.0 と 1.5 には DiT 用を選びます。1.5 はサイズとバージョンも合わせてください。
+
+標準の線形 LoRA を一度に 1 つ使えます。強度は 0 より大きく 2 以下で、初期値は 1 です。読み込みと解除でサービスが再起動し、モデルを切り替えると解除されます。曲には LoRA 名と強度が残ります。再開時は同じ重みと強度に戻してください。
+
+コマンドラインでは `acemusic service start --lora /path/to/style.safetensors --lora-scale 0.75` で起動できます。変更するときもコマンドラインから再起動してください。Flash の C++ バックエンドには Python パッケージ `gguf` も必要です。

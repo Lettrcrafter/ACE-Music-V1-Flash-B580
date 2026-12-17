@@ -209,6 +209,8 @@ curl -s -X POST $ACE/api/sessions -d '{
 | `abc` | 불리언 | `true`: 음악을 생성하기 전에 악보를 작성합니다. |
 | `music` | 불리언 | `false`: 악보만 작성하고 오디오는 생성하지 않습니다. |
 | `score` | 텍스트 | 모델이 악보를 직접 작성하는 대신 따라야 할 ABC 악보입니다. 악보의 템포, 조성, 박자를 계획에 반영합니다. |
+| `score_octaves` | -2~2 | `score`의 보컬 성부를 옥타브 단위로 옮긴 뒤 그 악보를 따릅니다. 다른 목소리로 커버할 때 씁니다. `1`이면 남성 곡을 여성이, `-1`이면 그 반대로 부릅니다. 곡에는 옮긴 악보가 저장됩니다. |
+| `score_semitones` | -12~12 | `score` 전체를 반음 단위로 조옮김한 뒤 그 악보를 따릅니다. 조표, 모든 음표, 코드 이름이 함께 옮겨집니다. 남성 곡을 여성이 부를 때는 4도나 5도(5 또는 7) 올리는 경우가 많습니다. |
 | `bpm`, `keyscale`, `timesignature` | 숫자, 텍스트, 숫자 | 계획의 템포, 조성(`"B♭ major"`), 마디당 박 수를 덮어씁니다. |
 | `streaming` | 불리언 | Flash의 기본값은 `true`입니다. ACE-Step 1.5는 `true`로 설정하면 스트리밍할 수 있습니다. YuE2와 ACE-Step 1.0은 전체 곡 생성만 지원합니다. |
 | `batch` | 정수 | 생성을 시작할 곡 수입니다. 시드는 `seed`, `seed + 1`, …로 지정됩니다. |
@@ -483,12 +485,12 @@ curl -s -X POST $ACE/api/library/upload -H 'X-Filename: original.flac' --data-bi
 더 새로운 ACE Music이 게시되었는지 알려 줍니다. `GET`은 네트워크에 접속하지 않고 알고 있는 내용을 반환합니다.
 
 ```json
-{"current": "0.1.0", "auto": true, "skipped": null, "checked": true,
+{"current": "0.1.0", "auto": true, "auto_download": false, "skipped": null, "checked": true,
  "latest": "0.2.0", "available": true, "notes": null,
  "url": "https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/tag/v0.2.0", "error": null}
 ```
 
-이 서비스가 아직 확인하지 않았으면 `checked`는 false입니다. `latest`, `available`, `notes`, `url`, `error`는 확인 결과와 함께 옵니다. `POST`는 `auto`(시작할 때 확인, `settings.json`의 `check_updates`)와 `skip`(다시 알리지 않을 버전 또는 `null`, `skipped_update`)을 저장하고, `"check": true`가 있으면 바로 확인합니다. Release의 `latest.json`을 읽고, 없는 Release는 GitHub의 latest-release API를 읽습니다. 요청에는 컴퓨터에 관한 정보가 들어 있지 않습니다. `ACEMUSIC_UPDATE_URL`로 테스트나 미러용 다른 매니페스트를 지정할 수 있습니다.
+이 서비스가 아직 확인하지 않았으면 `checked`는 false입니다. `latest`, `available`, `notes`, `url`, `error`는 확인 결과와 함께 옵니다. `POST`는 `auto`(시작할 때 확인, `settings.json`의 `check_updates`), `auto_download`(데스크톱 클라이언트가 찾은 릴리스를 스스로 내려받음, `auto_download_updates`, 기본값은 꺼짐)와 `skip`(다시 알리지 않을 버전 또는 `null`, `skipped_update`)을 저장하고, `"check": true`가 있으면 바로 확인합니다. Release의 `latest.json`을 읽고, 없는 Release는 GitHub의 latest-release API를 읽습니다. 요청에는 컴퓨터에 관한 정보가 들어 있지 않습니다. `ACEMUSIC_UPDATE_URL`로 테스트나 미러용 다른 매니페스트를 지정할 수 있습니다.
 
 <a id="performance-profile"></a>
 

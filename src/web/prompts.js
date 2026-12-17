@@ -42,6 +42,8 @@ function pool() {
 
 function fill(row) {
   const form=$("form");
+  // A new prompt should not silently reuse a previous song's plan.
+  if(form.elements.plan_caption?.value || form.elements.language?.value) $("plan-clear").click();
   form.elements.caption.value=row.caption;
   form.elements.lyrics.value=row.lyrics||"";
   previous=row.id;

@@ -33,7 +33,7 @@ Moore Threads GPU에는 자동 구성이 없고 `acemusic setup` 경로도 없�
 
 ## 설치
 
-한 줄 명령으로 `acemusic` 프로그램, Python 환경, GPU에 맞는 모델을 설치합니다. 데스크톱 클라이언트가 처음 시작할 때도 같은 단계를 수행합니다.
+처음에는 한 줄 명령으로 `acemusic` 프로그램, Python 환경, GPU에 맞는 모델을 설치합니다. 설치 경로에 CLI가 이미 있으면 프로그램만 교체하며 실행 중인 서비스, 설정, 모델은 변경하지 않습니다.
 
 ```sh
 curl -fsSL https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/latest/download/install.sh | sh    # macOS (Apple silicon), Linux (x86-64)
@@ -148,7 +148,7 @@ powershell -ExecutionPolicy Bypass -File src/tools/install.ps1 -Rollback
 
 Apple Silicon에서는 Flash, ACE-Step 1.0, 1.5, YuE2가 MLX 환경을 공유합니다. 소스 설치에는 `--extra mlx`를 사용하세요. 아래 모델별 Torch 의존성은 PyTorch용입니다. 원본 가중치를 변환하거나 다시 받을 필요가 없습니다. SheetSage2는 독립 환경에서 실행됩니다.
 
-MLX 자동 설정에서 ACE-Step 1.5의 0.6B LM은 8비트로 실행됩니다. 메모리가 24 GiB 미만이면 1.5는 단계별로 실행됩니다. 4B LM과 YuE2는 16 GiB 이상에서 8비트, 그 미만에서는 4비트를 사용합니다. 메모리 기준은 추정치입니다. 시작할 때 `--bits 4`, `--bits 8`, `--bits 16`으로 지정할 수 있습니다. 오디오 모델과 파일은 변경되지 않습니다. ACE-Step 1.0에는 음악 LM이 없습니다. `--backend pytorch`로 PyTorch를 지정할 수 있습니다. Linux NVIDIA 환경에서 가용 VRAM이 24 GiB 이상이고 기기나 단계별 로딩을 지정하지 않으면 1.5는 설치된 vLLM 환경을 자동 선택할 수 있습니다. 다른 PyTorch 환경에서는 Transformers가 기본입니다. C++와 GGUF는 Flash에서만 사용합니다.
+MLX 자동 설정에서 ACE-Step 1.5의 0.6B LM은 8비트로 실행됩니다. 메모리가 24 GiB 미만이면 1.5는 단계별로 실행됩니다. 4B LM과 YuE2는 16 GiB 이상에서 8비트, 그 미만에서는 4비트를 사용합니다. 메모리 기준은 추정치입니다. 시작할 때 `--bits 4`, `--bits 8`, `--bits 16`으로 지정할 수 있습니다. 오디오 모델과 파일은 변경되지 않습니다. ACE-Step 1.0에는 음악 LM이 없습니다. `--backend pytorch`로 PyTorch를 지정할 수 있습니다. Linux NVIDIA 환경에서 가용 VRAM이 24 GiB 이상이고 기기나 단계별 로딩을 지정하지 않으면 1.5는 설치된 vLLM 환경을 자동 선택할 수 있습니다. 다른 PyTorch 환경에서는 Transformers가 기본입니다. 내장 C++ 백엔드는 Flash 전용입니다. [audio.cpp](AUDIOCPP.md)에서 다른 호환 GGUF 모델도 사용할 수 있습니다. [모델 선택 가이드](MODELS.md)를 참고하세요.
 
 모든 백엔드는 하나의 모델 디렉터리를 읽습니다. 저장된 설정이 있으면 이를 사용하고, 없으면 소스 체크아웃에서는 `models/`, 패키지 설치에서는 `~/.local/share/acemusic/models/`를 사용합니다. `--models`로 이 경로를 변경할 수 있습니다. 웹 페이지의 폴더 설정에서도 지정할 수 있습니다.
 
@@ -219,3 +219,11 @@ MLX와 PyTorch/vLLM에서는 `--target`, `--drafter`, `--dit`, `--decoder`로 �
 | `gguf/` | C++ 백엔드용으로 변환된 파일 |
 
 Apple silicon에서 MLX는 전체 `drafter/`를 사용합니다. NVIDIA의 기본 vLLM 구성은 언어 모델만으로 곡을 생성합니다. 선택 사항인 드래프트 모델 사용을 활성화하려면 `acemusic setup --with-drafter`를 실행합니다. 설정 과정에서 전체 드래프트 모델을 바탕으로 음악 어휘를 로컬에서 준비하며, 다음에 서비스를 자동으로 시작할 때 해당 언어 모델에서 사용할 수 있도록 활성화합니다. 검증된 릴리스는 이러한 대상 모델 정밀도에 사용할 BF16 드래프트 모델을 `drafter/`에 제공합니다.
+
+## LoRA
+
+실행 중인 모델 옆의 **LoRA ＋** 를 눌러 Hugging Face 커뮤니티로 이동합니다. 호환되는 가중치를 내려받고 서비스가 실행되는 컴퓨터의 `.safetensors` 파일 또는 PEFT 폴더 절대 경로를 붙여 넣습니다. Flash와 YuE2에는 LM용, ACE-Step 1.0과 1.5에는 DiT용을 사용합니다. 1.5는 크기와 버전도 일치해야 합니다.
+
+표준 선형 LoRA를 한 번에 하나씩 사용합니다. 강도는 0 초과 2 이하이며 기본값은 1입니다. 불러오거나 해제하면 서비스가 다시 시작되고 모델을 바꾸면 해제됩니다. 곡에는 LoRA 이름과 강도가 남습니다. 이어서 생성하려면 같은 가중치와 강도를 복원하세요.
+
+명령줄에서는 `acemusic service start --lora /path/to/style.safetensors --lora-scale 0.75` 로 시작합니다. 이 설정을 바꾸려면 명령줄에서 다시 시작하세요. Flash C++ 백엔드에는 Python 패키지 `gguf` 도 필요합니다.

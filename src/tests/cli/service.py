@@ -3,6 +3,7 @@
 Run after cargo build: python src/tests/cli/service.py
 """
 
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
 from pathlib import Path
@@ -13,9 +14,11 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import unittest
 import urllib.error
 import urllib.request
+import venv
 
 ROOT = Path(__file__).resolve().parents[3]
 BINARY = ROOT / "target/debug/acemusic"
@@ -26,6 +29,37 @@ def free_port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
+
+
+class ShutdownTest(unittest.TestCase):
+    def test_stop_waits_for_a_draining_listener_without_requiring_model_info(self):
+        # Acknowledgement can arrive before the executor has finished shutting
+        # down. The listener can still be bound while HTTP is no longer served.
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200 if self.path == "/api/shutdown" else 404)
+                self.end_headers()
+                self.wfile.write(b'{"shutting_down":true}')
+
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            host = f"http://127.0.0.1:{server.server_port}"
+            server.timeout = 5
+            child = subprocess.Popen(
+                [str(BINARY), "service", "stop", "--json"],
+                env=dict(os.environ, ACEMUSIC_HOST=host),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            self.addCleanup(child.kill)
+            server.handle_request()
+            # Exceed the old /api/info timeout. Do not accept any further requests.
+            time.sleep(3.6)
+            premature = child.poll()
+        output, error = child.communicate(timeout=10)
+        self.assertIsNone(premature, error.decode())
+        self.assertEqual(child.returncode, 0, error.decode())
+        self.assertFalse(json.loads(output)["running"])
 
 
 class NativeService(unittest.TestCase):
@@ -145,6 +179,67 @@ class NativeService(unittest.TestCase):
         self.assertNotIn("pending_model", saved)
         self.assertNotIn("--yue2", json.loads((audio / "engine-args.json").read_text()))
 
+    def test_lora_load_rollback_history_and_unload(self):
+        models = self.root / "models"
+        for folder in ("lm", "dit", "decoder"):
+            (models / folder).mkdir(parents=True)
+        settings = dict(models=str(models), audio=str(self.root / "audio"))
+        adapter = self.root / "蓝 调.safetensors"
+        broken = self.root / "broken.safetensors"
+        for path in (adapter, broken):
+            path.touch()
+
+        def switch(path):
+            launch = {"lora": str(path), "lora_scale": 0.75} if path else {"lora": None}
+            self.assertTrue(self.call("/api/settings", dict(settings, launch=launch))["restarting"])
+
+        def adapter_ready():
+            # A poll can still reach the old listener during intentional shutdown.
+            info = self.call("/api/info")
+            self.assertIn(info["readiness"], ("warming", "ready"))
+            if info["readiness"] == "ready":
+                self.assertEqual(info["lora"]["scale"], 0.75)
+                return True
+            return False
+
+        switch(adapter)
+        self.wait(adapter_ready)
+        self.assertEqual(self.call("/api/info")["lora"]["name"], adapter.stem)
+        song = self.call("/api/sessions", {"caption": "Jazz", "duration": 0.1})
+        self.assertNotIn(str(adapter), json.dumps(song, ensure_ascii=False))
+        self.wait(lambda: self.call("/api/sessions")["sessions"][0]["status"] == "complete")
+        switch(broken)
+        self.wait(lambda: self.call("/api/launch").get("lora_error") == "Incompatible test adapter", timeout=20)
+        self.assertEqual(self.call("/api/info")["lora"]["name"], adapter.stem)
+        adapter.unlink()
+        switch(None)
+        self.wait(lambda: "lora" not in self.call("/api/info"))
+        self.assertEqual(
+            self.call("/api/sessions?source=1")["sessions"][0]["source"]["lora"], {"name": adapter.stem, "scale": 0.75}
+        )
+
+    def test_cli_lora_strength_must_match_to_resume(self):
+        adapter = self.root / "style.safetensors"
+        adapter.touch()
+        self.stop()
+        self.start("--lora", str(adapter))
+        self.assertEqual(self.call("/api/info")["lora"]["scale"], 1)
+        job = self.call("/api/sessions", dict(caption="Jazz", duration=10))
+        path = "/api/sessions/" + job["id"]
+        self.wait(lambda: self.call(path)["status"] == "running")
+        self.call(path + "/pause", {})
+        self.wait(lambda: self.call(path)["status"] == "paused" and not self.call("/api/info")["busy"])
+
+        self.stop()
+        self.start("--lora", str(adapter), "--lora-scale", "0.5")
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            self.call(path + "/resume", {})
+        self.assertIn("original LoRA", error.exception.read().decode())
+        self.stop()
+        self.start("--lora", str(adapter), "--lora-scale", "1.0")
+        self.call(path + "/resume", {})
+        self.wait(lambda: self.call(path)["status"] == "running")
+
     def test_loop_depth_reaches_worker_on_restart_and_explicit_overrides_win(self):
         """Exercise the settings API, saved choices, CLI and worker environment together."""
         def applied(depth, source):
@@ -263,10 +358,25 @@ class NativeService(unittest.TestCase):
 
     def test_symlinked_installed_cli_finds_its_own_python(self):
         self.stop()
-        installed = self.root / "environment/bin"
-        installed.mkdir(parents=True)
+        # Use a real isolated interpreter. A script that always starts the fake
+        # engine cannot answer the CLI's wheel version and module probes.
+        environment = self.root / "environment"
+        venv.create(environment, symlinks=True, with_pip=False)
+        installed = environment / "bin"
         shutil.copy2(BINARY, installed / "acemusic")
-        shutil.copy2(self.root / "python", installed / "python")
+        packages = Path(subprocess.check_output(
+            [installed / "python", "-I", "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
+            text=True,
+        ).strip())
+        self.assertTrue(packages.resolve().is_relative_to(environment.resolve()))
+        package = packages / "acemusic"
+        package.mkdir()
+        (package / "__init__.py").touch()
+        shutil.copy2(FAKE, package / "engine.py")
+        version = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+        metadata = packages / f"acemusic-{version}.dist-info"
+        metadata.mkdir()
+        (metadata / "METADATA").write_text(f"Metadata-Version: 2.1\nName: acemusic\nVersion: {version}\n")
         entry = self.root / "acemusic"
         entry.symlink_to(installed / "acemusic")
         env = dict(self.env)

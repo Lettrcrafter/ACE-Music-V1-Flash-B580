@@ -198,7 +198,7 @@ class WholeSongTest(unittest.TestCase):
         self.assertEqual(tokens, [])
         engine.step.assert_not_called()
         request_id = engine.add_request.call_args.args[0]
-        engine.abort_request.assert_called_once_with(request_id)
+        engine.abort_request.assert_called_once_with([request_id])
 
     def test_explicit_streaming_and_replay(self):
         from acemusic.backend.step15.streaming import LiveCodes

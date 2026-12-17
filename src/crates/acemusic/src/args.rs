@@ -83,6 +83,20 @@ fn model_options(command: Command, multiple: bool) -> Command {
         })
 }
 
+/// Provision the saved recipe unless a Flash-only precision was requested.
+pub fn provision_selection(
+    options: &ArgMatches,
+    saved: &serde_json::Value,
+) -> anyhow::Result<acemusic::addons::Addons> {
+    let flash = options.get_one::<String>("precision").is_some();
+    let saved = if flash {
+        &serde_json::Value::Null
+    } else {
+        saved
+    };
+    model_selection(options, saved)
+}
+
 pub fn model_selection(
     options: &ArgMatches,
     saved: &serde_json::Value,
@@ -101,6 +115,9 @@ pub fn model_selection(
             saved["model"].as_str()
         })
         .unwrap_or("flash");
+    if model == "audiocpp" {
+        anyhow::bail!("Use the audio.cpp installer for GGUF weights, or choose a native --model");
+    }
     if model == "flash" && !explicit {
         return Ok(Default::default());
     }
@@ -151,14 +168,54 @@ pub fn model_selection(
     })
 }
 
+/// What a song is made from; shared by `run` and `plan`, in `run`'s help order.
+fn song_inputs(command: Command, abc: bool) -> Command {
+    let command = command
+        .arg(Arg::new("description").help("Style, instruments, mood, voice and tempo"))
+        .arg(text("example", "Built-in example number or saved prompt ID"))
+        .arg(
+            text("duration", "Seconds, capped at 600 (model decides when omitted)")
+                .allow_negative_numbers(true)
+                .value_parser(value_parser!(f64)),
+        )
+        .arg(
+            text("seed", "Sampling seed; replay also depends on backend and concurrency")
+                .allow_negative_numbers(true)
+                .value_parser(value_parser!(i64)),
+        );
+    let command = if abc {
+        command.arg(flag("abc", "Write an ABC score before the music"))
+    } else {
+        command
+    };
+    command
+        .arg(text("score", "ABC file to follow"))
+        .arg(text("plan-caption", "Replace the plan's description"))
+        .arg(text("plan-caption-file", "UTF-8 file for --plan-caption").value_name("file"))
+        .arg(text("plan", "Plan file from `acemusic plan`; fixes its fields").value_name("file"))
+        .group(ArgGroup::new("given-plan").args(["plan-caption", "plan-caption-file", "plan"]))
+        .arg(text("cover", "Library song or audio file to cover"))
+}
+
 fn service_options(command: Command) -> Command {
     let command = model_options(command, false);
     let mut serve = command
         .after_help("Native Rust HTTP service, queue and library. Set ACEMUSIC_PYTHON to the existing model environment. Inference and hyperparameters remain in Python.")
         .arg(text("port", "Listen port; defaults to ACEMUSIC_HOST's, else the first free one from 23765").value_parser(value_parser!(u16)))
+        .arg(text("audiocpp", "Run a local audio.cpp recipe (MODELS/audio.cpp/ID.json) instead of the recommended backend")
+            .conflicts_with_all(["model","lora","commands","step-lm","step-dit","step-vae","backend","lm-backend","target","decoder","drafter","dit","bits","precision","loop-depth","staged","audio-device","lm-device","draft-text","draft-music","ar-python","audio-python","kv-cache-memory-bytes","gpu-memory-utilization"]))
+        .arg(text("audiocpp-version", "Installed audio.cpp build ID (default: recommended)").requires("audiocpp"))
         .arg(text("backend", "Audio backend; cpp renders audio in C++").value_parser(["mlx", "pytorch", "cpp"]))
         .arg(text("lm-backend", "Language model runtime; vLLM where installed, else the captured-graph runtime on an AMD GPU")
             .value_parser(["mlx", "vllm", "transformers", "cpp", "nanovllm"]))
+        .arg(text("lora", "Local LoRA .safetensors file or adapter folder")
+            .conflicts_with("commands"))
+        .arg(text("lora-scale", "LoRA strength above 0 and up to 2 (default 1)")
+            .requires("lora")
+            .value_parser(|value: &str| {
+                value.parse::<f64>().ok().filter(|n| *n > 0.0 && *n <= 2.0)
+                    .map(|v| v.to_string()).ok_or("Expected LoRA strength in (0, 2]")
+            }))
         .arg(text("loop-depth", "Recurrent-block passes per token: 1, 2 (default), or 3")
             .value_parser(value_parser!(u8).range(1..=3)))
         .arg(text("bits", "LM precision. ACE-Step 1.5 and YuE2 on MLX automatically select 4 or 8 bits. Flash on MLX, C++ and the captured-graph runtime default to 4; the captured-graph runtime follows a compressed-tensors checkpoint instead, when the model directory holds one; vLLM loads the compressed-tensors checkpoint of that width (--target, or MODELS/lm-int4 / lm-int8)").value_parser(["4", "8", "16"]))
@@ -229,7 +286,7 @@ pub fn launch_options(options: &ArgMatches) -> anyhow::Result<serde_json::Value>
             let mut value = raw.to_string_lossy().into_owned();
             if matches!(
                 name,
-                "models" | "out" | "target" | "drafter" | "dit" | "decoder" | "commands"
+                "models" | "out" | "target" | "drafter" | "dit" | "decoder" | "commands" | "lora"
             ) || (matches!(name, "ar-python" | "audio-python")
                 && std::path::Path::new(&value).components().count() > 1)
             {
@@ -245,6 +302,9 @@ pub fn launch_options(options: &ArgMatches) -> anyhow::Result<serde_json::Value>
             }
             values.insert(name.into(), serde_json::Value::String(value));
         }
+    }
+    if values.contains_key("lora") {
+        values.entry("lora-scale").or_insert_with(|| "1".into());
     }
     Ok(serde_json::Value::Object(values))
 }
@@ -282,7 +342,14 @@ pub fn parser() -> Command {
             .arg(
                 text("upstream-port", "Proxy an existing loopback tunnel")
                     .value_parser(value_parser!(u16))
-                    .conflicts_with_all(["loop-depth", "model", "step-lm", "step-dit", "step-vae"]),
+                    .conflicts_with_all([
+                        "loop-depth",
+                        "model",
+                        "step-lm",
+                        "step-dit",
+                        "step-vae",
+                        "lora",
+                    ]),
             )
             .group(ArgGroup::new("service-mode").args(["commands", "upstream-port"]));
     let start = service_options(client(
@@ -302,32 +369,12 @@ pub fn parser() -> Command {
         .subcommand(start)
         .subcommand(client("stop", "Stop the service and release model memory"));
 
-    let run = audio(lyrics(client("run", "Make a song and save its audio")))
-        .arg(Arg::new("description").help("Style, instruments, mood, voice and tempo"))
-        .arg(text(
-            "example",
-            "Built-in example number or saved prompt ID",
-        ))
-        .arg(
-            text(
-                "duration",
-                "Seconds, capped at 600 (model decides when omitted)",
-            )
-            .allow_negative_numbers(true)
-            .value_parser(value_parser!(f64)),
-        )
-        .arg(
-            text(
-                "seed",
-                "Sampling seed; replay also depends on backend and concurrency",
-            )
-            .allow_negative_numbers(true)
-            .value_parser(value_parser!(i64)),
-        )
-        .arg(flag("abc", "Write an ABC score before the music"))
-        .arg(text("score", "ABC file to follow"))
-        .arg(text("cover", "Library song or audio file to cover"))
+    let run = song_inputs(audio(lyrics(client("run", "Make a song and save its audio"))), true)
         .arg(flag("whole-song", "Render once after all music tokens"))
+        .arg(
+            flag("plan-caption-prompt", "After the plan, use its given description in place of the prompt's")
+                .requires("given-plan"),
+        )
         .arg(
             text(
                 "concurrency",
@@ -335,6 +382,13 @@ pub fn parser() -> Command {
             )
             .value_parser(value_parser!(u8).range(1..=4)),
         );
+    let plan = song_inputs(lyrics(client("plan", "Write only the plan, as a file to edit for run --plan")), false)
+        .arg(text("from", "Write the plan of this library song instead; makes nothing").conflicts_with_all([
+            "description", "example", "lyrics", "lyrics-file", "duration", "seed", "score", "plan-caption",
+            "plan-caption-file", "plan", "cover",
+        ]))
+        .arg(text("output", "Plan file; defaults to stdout").short('o'))
+        .after_help("Fields: bpm, caption, duration, keyscale, language, timesignature. Lines starting with # are ignored.");
 
     Command::new("acemusic")
         .about("ACE Music V1 Flash: songs on this computer")
@@ -348,7 +402,7 @@ pub fn parser() -> Command {
         .subcommand(client("update", "Check whether a newer release of ACE Music is published"))
         .subcommand(model_source(client("download", "Download the model files this computer's configuration loads"))
             .arg(flag("dry-run", "Show what would be downloaded and stop")))
-        .subcommand(serve).subcommand(service).subcommand(run)
+        .subcommand(serve).subcommand(service).subcommand(run).subcommand(plan)
         .subcommand(client("profile", "Benchmark four fixed songs on the selected backend")
             .arg(flag("yes", "Start without the interactive Run prompt").conflicts_with_all(["list","show"]))
             .arg(text("samples", "Comma-separated sample IDs, e.g. 01,03,07,10").conflicts_with_all(["list","show","full"]))
@@ -423,6 +477,15 @@ mod tests {
                 .yue2
         );
         for cmd in ["download", "setup", "serve"] {
+            let inherited = select(&["acemusic", cmd]).unwrap().step.unwrap();
+            assert_eq!((inherited.lm, inherited.dits()), ("0.6B", vec!["turbo"]));
+            if cmd != "serve" {
+                let matches = parser()
+                    .try_get_matches_from(["acemusic", cmd, "--precision", "int8"])
+                    .unwrap();
+                let (_, options) = matches.subcommand().unwrap();
+                assert!(!super::provision_selection(options, &saved).unwrap().any());
+            }
             for args in [
                 ["--model", "flash", "--step-dit", "sft"],
                 ["--model", "flash", "--step-vae", "scragvae"],

@@ -11,6 +11,7 @@
 - [最初の曲を作る前に](#before-the-first-song)
 - [曲を作る](#make-a-song)
 - [歌詞、長さ、シード](#lyrics-length-and-seed)
+- [計画を編集する](#edit-the-plan)
 - [サンプルと保存したプロンプト](#examples-and-saved-prompts)
 - [ライブラリ](#the-library)
 - [オーディオを保存する](#save-audio)
@@ -90,6 +91,28 @@ Coffee steam and an open door
 [Chorus]
 Stay a little longer
 ```
+
+<a id="edit-the-plan"></a>
+
+## 計画を編集する
+
+モデルは音楽を作る前に計画を書きます。計画には説明、テンポ、キー、拍子、長さ、言語が入ります。音楽トークンと DiT は計画に従うので、プロンプトを変えずに計画を編集するだけで曲が変わります。
+
+```sh
+acemusic plan "warm R&B, female vocal" --lyrics-file words.txt --seed 42 -o song.plan.yaml
+# edit song.plan.yaml, then
+acemusic run "warm R&B, female vocal" --lyrics-file words.txt --seed 42 --plan song.plan.yaml -o song.flac
+```
+
+| オプション | 意味 |
+| --- | --- |
+| `acemusic plan … -o FILE` | 計画だけを書きます。1 行に `項目: 値` を 1 つずつ書きます。オーディオのないライブラリ項目が 1 つ追加されます。`--score` や `--cover` を付けると、その楽譜も読み込みます。 |
+| `acemusic plan --from ID` | 作成済みの曲の計画を書きます。何も生成しません。 |
+| `--plan FILE` | ファイルにある項目を固定します。モデルに選ばせたい項目は行ごと削除します。`#` で始まる行はコメントです。`--duration` も指定すると、ファイルの値より優先されます。 |
+| `--plan-caption TEXT`, `--plan-caption-file FILE` | 計画の説明だけを置き換えます。説明を含む `--plan` とは併用できません。 |
+| `--plan-caption-prompt` | 計画のあと、楽譜と音楽の段階でも、`run` に渡した説明の代わりに編集した説明を読みます。既定ではオフです。 |
+
+項目は `bpm`、`caption`、`duration`、`keyscale`（`B♭ minor` や `F# major` の形）、`language`（`en` のようなコード 1 つ）、`timesignature`（`4` のような 1 小節の拍数）です。説明が長すぎると、DiT の 512 トークンのテキスト入力からテンポ、キー、長さがはみ出すことがあります。説明は数文に収めてください。
 
 <a id="examples-and-saved-prompts"></a>
 

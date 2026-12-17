@@ -1,8 +1,50 @@
 """Regressions for the native build matrix, including mixed and embedded changes."""
 
+import gzip
+import hashlib
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
+from tools.build_desktop import engine_package
 from tools.plan_desktop_ci import build_matrix, FULL
+
+
+class EnginePackageTest(unittest.TestCase):
+    def test_trial_engines_are_portable_and_target_specific(self):
+        for target, platform, suffix in (
+            ("x86_64-unknown-linux-gnu", "linux", ""),
+            ("x86_64-pc-windows-msvc", "windows", ".exe"),
+        ):
+            with self.subTest(target=target), TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                (root / ("audiocpp_server" + suffix)).write_bytes(b"engine")
+                path = engine_package(root, root / "out", "bundled", target)
+                manifest = json.loads(path.read_text())
+                self.assertEqual(manifest["url"], "bundled:engine.gz")
+                archive = path.parent / f"audio-cpu-{platform}-x64-{manifest['sha256']}.gz"
+                self.assertEqual(gzip.decompress(archive.read_bytes()), b"engine")
+
+    def test_local_and_release_catalog_reference_the_same_independent_engine(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            binary = b"standalone test engine"
+            (root / "audiocpp_server").write_bytes(binary)
+            digest = hashlib.sha256(binary).hexdigest()
+            output = root / "out"
+            archive = output / f"audio-metal-arm64-{digest}.gz"
+            local = json.loads(engine_package(root, output, None).read_text())
+            data = archive.read_bytes()
+            self.assertEqual(local["url"], archive.as_uri())
+            self.assertEqual(gzip.decompress(data), binary)
+            self.assertEqual(local["size"], len(data))
+            self.assertEqual(local["binary_size"], len(binary))
+            self.assertEqual(local["sha256"], digest)
+            remote = "https://example.org/engines/"
+            release = json.loads(engine_package(root, output, remote).read_text())
+            self.assertEqual(release, {**local, "url": remote + archive.name})
+            self.assertEqual(archive.read_bytes(), data)
 
 
 def pull_request(*paths):
@@ -42,6 +84,7 @@ class DesktopCI(unittest.TestCase):
         self.assertTrue(
             all("package-desktop" in tasks for tasks in pull_request("src/tools/build_desktop.py").values())
         )
+        self.assertTrue(all("package-desktop" in tasks for tasks in pull_request("src/tools/audiocpp/install.py").values()))
         self.assertTrue(all(tasks == FULL for tasks in pull_request(".github/workflows/desktop.yml").values()))
 
     def test_platform_specific_changes(self):

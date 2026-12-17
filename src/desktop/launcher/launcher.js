@@ -145,6 +145,8 @@ function applyLanguage() {
   $('sheetsage2').title = t('models.sheet');
   $('models').placeholder = t('models.placeholder');
   if (onboarding) {
+    for (const tile of document.querySelectorAll('.package-tile')) tile.refresh();
+    languageFilter();
     showHardware();
     showPlan();
     showModels();
@@ -326,13 +328,252 @@ function stepChoices() {
   return { step_lm: radio('step-lm'), step_dit: prefix + radio('step-variant'), step_vae: radio('step-vae') };
 }
 
+// Cards reflect only recipes supported by the installed engine. Keep all
+// panels mounted so that changing tabs never drops an explicit selection.
+const modelNames = {
+  flash: 'V1 Flash', yue2: 'YuE2', 'ace-step-1.5': 'ACE-Step 1.5', 'ace-step-1.0': 'ACE-Step 1.0',
+  'flash-q4': 'Flash GGUF · Q4', 'flash-q8': 'Flash GGUF · Q8', 'flash-f16': 'Flash GGUF · F16',
+  supertonic: 'Supertonic 3', 'moss-sfx': 'MOSS SoundEffect v2',
+};
+const tasks = ['music', 'tts', 'sfx', 'other'];
+const featured = {
+  music: ['ace_music', 'ace_step', 'yue2', 'heartmula'],
+  tts: ['supertonic', 'pocket_tts', 'qwen3_tts', 'kokoro_tts'],
+  sfx: ['moss_soundeffect', 'stable_audio', 'controlfoley', 'minimax_h3'],
+  other: [],
+};
+let implicitFlash = false;
+let currentTask = 'music';
+let expanded = false;
+
+function audioSelections() {
+  return Object.keys(onboarding.audio_models || {}).filter(id => $(id)?.checked);
+}
+
+function playableModels() {
+  return [
+    $('flash').checked && 'flash', $('yue2').checked && 'yue2',
+    $('step15').checked && 'ace-step-1.5', $('step10').checked && 'ace-step-1.0',
+    ...audioSelections().filter(id => !onboarding.audio_models[id].download_only),
+  ].filter(Boolean);
+}
+
+const grid = kind => $(kind === 'music' ? 'music-grid' : 'panel-' + kind);
+
+// Show only declared family languages. Keep unlabelled packages in the unfiltered list.
+function languageCodes(card) {
+  if (!Array.isArray(card.languages)) return [];
+  // Family specs mix locale tags, dialect names (ar-MSA) and free text.
+  // Pass only the primary language to Intl, even for non-standard dialects.
+  return card.languages.flatMap(value => {
+    const match = /^([a-z]{2,3})(?:[-_][a-z]+)?$/i.exec(value);
+    return match ? [match[1].toLowerCase()] : [];
+  });
+}
+
+function languageFilter() {
+  const menu = $('catalog-language');
+  const current = menu.value;
+  const codes = new Set();
+  for (const card of Object.values(onboarding.audio_models || {})) {
+    if (card.kind === currentTask) {
+      for (const code of languageCodes(card)) codes.add(code);
+    }
+  }
+  const names = new Intl.DisplayNames([language], { type: 'language' });
+  menu.replaceChildren(new Option(t('models.any_language'), ''));
+  for (const code of [...codes].sort()) menu.append(new Option(names.of(code) || code, code));
+  if (codes.has(current)) menu.value = current;
+  menu.hidden = !codes.size;
+  menu.setAttribute('aria-label', t('models.any_language'));
+  $('catalog-size').setAttribute('aria-label', t('models.any_size'));
+}
+
+function matchingPackages(variants, query, lang, limit) {
+  return variants.filter(([id, card]) => {
+    if (lang && !languageCodes(card).includes(lang)) return false;
+    if (limit && (!card.size || card.size > limit * 2 ** 30)) return false;
+    const text = [id, card.package, card.title, card.label, card.repo].join(' ').toLowerCase();
+    return query.split(/\s+/).every(word => text.includes(word));
+  });
+}
+
+function filterCatalog() {
+  const cards = [...grid(currentTask).children];
+  const query = $('catalog-search').value.trim().toLowerCase();
+  const more = $('catalog-more');
+  const limit = currentTask === 'other' ? 0 : 4;
+  const all = expanded || !limit || cards.length <= limit;
+  $('cpp-library').hidden = !cards.length;
+  $('catalog-count').textContent = String(cards.length);
+  more.hidden = cards.length <= limit || !limit;
+  more.setAttribute('aria-expanded', String(all));
+  more.textContent = t(expanded ? 'models.less' : 'models.more');
+  $('catalog-search-row').hidden = !all || cards.length <= 4;
+  $('catalog-search').placeholder = t('models.search');
+  $('catalog-search').setAttribute('aria-label', t('models.search'));
+  let visible = 0;
+  cards.forEach((card, index) => {
+    const chosen = card.querySelector('input').checked;
+    const matches = card.filterPackages(query, $('catalog-language').value, Number($('catalog-size').value));
+    card.hidden = all ? !matches : index >= limit && !chosen;
+    if (!card.hidden) visible++;
+  });
+  $('catalog-empty').hidden = visible > 0;
+}
+
+function selectTask(task) {
+  currentTask = task;
+  $('catalog-language').value = '';
+  $('catalog-size').value = '';
+  languageFilter();
+  expanded = false;
+  $('catalog-search').value = '';
+  $('music-options').hidden = task !== 'music';
+  $('music-grid').hidden = task !== 'music';
+  for (const kind of tasks) {
+    const tab = $('tab-' + kind);
+    tab.setAttribute('aria-selected', String(kind === task));
+    tab.tabIndex = kind === task ? 0 : -1;
+    $('panel-' + kind).hidden = kind !== task;
+  }
+  filterCatalog();
+}
+
+// One family per tile. Changing the package of a checked tile updates the
+// download and the startup choice together, without selecting another task.
+function familyCard(variants, active) {
+  const tile = element('div', 'package-tile');
+  const label = element('label');
+  const check = element('input');
+  check.type = 'checkbox';
+  const title = element('strong');
+  const meta = element('span', 'package-info');
+  const menu = element('select');
+  const link = element('a', 'package-link', '↗');
+  link.target = '_blank';
+  link.rel = 'noopener noreferrer';
+  const rank = ([id, card]) => {
+    if (id === active) return 0;
+    if (['flash-q4','supertonic','moss-sfx'].includes(id)) return 1;
+    if (card.download_only) return 5;
+    if (card.recommended) return 2;
+    return id.includes('q8_0') ? 3 : 4;
+  };
+  variants.sort((a, b) => rank(a) - rank(b));
+  const first = variants[0][1];
+  title.textContent = first.title;
+  for (const [id, card] of variants) {
+    const variant = card.label.replace(first.title, '').trim() || card.format.toUpperCase();
+    menu.append(new Option(variant, id));
+    modelNames[id] = card.label + ' · audio.cpp';
+  }
+  function updatePackage() {
+    const card = onboarding.audio_models[menu.value];
+    check.id = menu.value;
+    menu.setAttribute('aria-label', first.title + ' · ' + t('step.models'));
+    menu.title = card.label;
+    link.href = 'https://huggingface.co/' + card.repo;
+    link.title = card.repo;
+    link.setAttribute('aria-label', card.title + ' · Hugging Face');
+    meta.textContent = [card.download_only ? t('models.files_only') : card.backend.toUpperCase(),
+      card.size ? amount(card.size) : card.format.toUpperCase(),
+      ['experimental', 'community', 'testing'].includes(card.status) ? t('models.' + card.status) : '',
+      card.gated ? t('models.access') : ''].filter(Boolean).join(' · ');
+  }
+  check.checked = menu.value === active;
+  menu.onchange = event => {
+    event.stopPropagation();
+    updatePackage();
+    if (check.checked) check.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  tile.filterPackages = (query, lang, limit) => {
+    const matches = matchingPackages(variants, query, lang, limit);
+    const ids = new Set(matches.map(([id]) => id));
+    // Filtering must never change an existing download. Keep its option visible
+    // until the user deliberately chooses a replacement in the same family.
+    for (const option of menu.options) {
+      option.hidden = !ids.has(option.value) && !(check.checked && option.selected);
+    }
+    if (!check.checked && matches.length && !ids.has(menu.value)) {
+      menu.value = matches[0][0];
+      updatePackage();
+    }
+    return matches.length > 0;
+  };
+  tile.refresh = updatePackage;
+  updatePackage();
+  label.append(check, title, meta);
+  tile.append(label, menu, link);
+  return tile;
+}
+
+function setupAudioCards(saved, explicit) {
+  const catalog = onboarding.audio_models || {};
+  const requested = new URLSearchParams(location.search).get('task');
+  const active = !explicit && saved.model === 'audiocpp' && catalog[saved.audiocpp] ? saved.audiocpp : null;
+  implicitFlash = !explicit && (!onboarding.settings.onboarded || Boolean(requested)) && $('flash').checked;
+  if (active) $('flash').checked = false;
+  $('startup-model').replaceChildren();
+  for (const kind of tasks) {
+    const groups = new Map();
+    for (const [id, card] of Object.entries(catalog)) {
+      if (card.kind !== kind || !card.family) continue;
+      if (!groups.has(card.family)) groups.set(card.family, []);
+      groups.get(card.family).push([id, card]);
+    }
+    const order = family => {
+      const index = featured[kind].indexOf(family);
+      return index < 0 ? 100 : index;
+    };
+    const families = [...groups].sort(([a], [b]) => order(a) - order(b) || a.localeCompare(b));
+    grid(kind).replaceChildren(...families.map(([, variants]) => familyCard(variants, active)));
+    $('tab-' + kind).hidden = kind !== 'music' && !families.length;
+  }
+  $('model-tabs').hidden = tasks.slice(1).every(kind => $('tab-' + kind).hidden);
+  const task = tasks.includes(requested) && !$('tab-' + requested).hidden ? requested : catalog[active]?.kind;
+  selectTask(task || 'music');
+}
+
+function refreshStartup(preferred) {
+  if (!onboarding.audio_models) return;
+  const selected = playableModels();
+  const list = $('startup-model');
+  const current = preferred || list.value;
+  list.replaceChildren(...selected.map(id => new Option(modelNames[id], id)));
+  if (selected.includes(current)) list.value = current;
+  $('startup-row').hidden = selected.length < 2;
+  const audio = audioSelections();
+  const licenses = $('package-licenses');
+  licenses.hidden = !audio.length;
+  if (audio.length) {
+    $('package-links').replaceChildren(...modelLicenses.audio(audio.map(id => onboarding.audio_models[id])));
+  }
+  const summary = $('selected-models');
+  summary.replaceChildren();
+  summary.hidden = !audio.length && currentTask === 'music';
+  for (const id of [...selected.filter(id => !audio.includes(id)), ...audio]) {
+    const item = element('button', '', modelNames[id] + '  ×');
+    item.type = 'button';
+    item.onclick = () => $({ 'ace-step-1.5': 'step15', 'ace-step-1.0': 'step10' }[id] || id).click();
+    summary.append(item);
+  }
+  for (const kind of tasks) {
+    const count = grid(kind).querySelectorAll('input:checked').length +
+      (kind === 'music' ? $('panel-music').querySelectorAll('input:checked').length : 0);
+    $('tab-' + kind).querySelector('.tab-count').textContent = count || '';
+  }
+  filterCatalog();
+}
+
 // The scan accounts for an existing checkpoint of a different width.
 // With an empty folder, download the last selected width or the default.
 function mlxBits() {
   return inspection?.mlx_bits ?? onboarding.settings?.mlx_bits ?? 4;
 }
 
-function showModels() {
+function showModels(preferred) {
+  refreshStartup(preferred);
   const list = $('models-status');
   const notes = $('models-notes');
   list.replaceChildren();
@@ -354,24 +595,40 @@ function showModels() {
   if (step.step_lm) extras.push(['ACE-Step 1.5', inspection?.weights.step15.some(matchesStep), stepReady]);
   if (step10) extras.push(['ACE-Step 1.0', inspection?.weights.step10, inspection?.step10]);
   if (sheet) extras.push(['SheetSage2 + MERT', inspection?.weights.sheetsage2, inspection?.sheetsage2]);
+  const audio = audioSelections();
+  if (onboarding.saved_engine && audio.includes(onboarding.saved_engine[0])) {
+    extras.push(['audio.cpp · ' + onboarding.saved_engine[1], true, true]);
+  }
+  if (audio.some(id => id !== onboarding.saved_engine?.[0] && !onboarding.audio_models[id].download_only)) {
+    const ready = inspection?.audio_engine_ready;
+    extras.push([`audio.cpp · ${onboarding.audio_pin}`, ready, ready, 'models.pending_engine']);
+  }
+  for (const id of audio) {
+    const installed = inspection?.audiocpp?.includes(id);
+    extras.push([modelNames[id], installed, installed, 'models.pending_weights']);
+  }
   const flashReady = !flash || (lm && (!mlx() || inspection.drafter)
     && inspection.dit && inspection.decoder);
   const filesFound = flashReady && extras.every(([, present]) => present);
-  const ready = filesFound && extras.every(([, , usable]) => usable);
-  $('third-party').hidden = !sheet && !step.step_lm && !step10 && !native;
+  const ready = playableModels().length > 0 && filesFound && extras.every(([, , usable]) => usable);
+  $('third-party').hidden = !audio.length && !sheet && !step.step_lm && !step10 && !native;
   // Show each license only once, including dependencies of the selected recipe.
-  $('weight-licenses').hidden = !flash && !sheet && !step.step_lm && !step10 && !native;
-  $('flash-license').hidden = !flash;
+  $('weight-licenses').hidden = !flash && !sheet && !step.step_lm && !step10 && !native
+    && !audio.some(id => id.startsWith('flash-') || id === 'supertonic' || id === 'moss-sfx');
+  $('flash-license').hidden = !flash && !audio.some(id => id.startsWith('flash-'));
+  $('supertonic-license').hidden = !audio.includes('supertonic');
+  $('moss-license').hidden = !audio.includes('moss-sfx');
   $('step15-license').hidden = !step.step_lm;
   $('step10-license').hidden = !step10;
   $('scrag-license').hidden = step.step_vae !== 'scragvae';
-  $('sheet-license').hidden = !sheet;
+  $('sheet-license').hidden = $('mert-license').hidden = !sheet;
+  $('vae-license').hidden = !native;
   $('sheet-info').hidden = !sheet;
   $('yue2-license').hidden = !native;
   if (!inspection) {
     note(notes, t('models.none'));
   } else if (!inspection.exists) {
-    note(notes, t('models.absent'), 'warning');
+    note(notes, t('models.create_folder'));
   } else {
     // File detection is independent of the managed runtime on a new computer.
     const found = (present, usable = present) => {
@@ -398,11 +655,16 @@ function showModels() {
           : t('models.substitute', { wanted: wanted.toUpperCase(), loads: inspection.loads.toUpperCase() }), 'warning');
       }
     }
-    for (const [name, present, usable] of extras) {
-      fact(list, name, ...found(present, usable));
+    for (const [name, present, usable, pending] of extras) {
+      if (!present && pending) fact(list, name, t(pending));
+      else fact(list, name, ...found(present, usable));
     }
   }
   $('begin').disabled = downloading || !ready;
+  if (!playableModels().length) {
+    $('begin-hint').textContent = t('models.pick_start');
+    return;
+  }
   $('begin-hint').textContent = t(ready ? 'begin.hint.ready'
     : filesFound ? 'begin.hint.runtime' : 'begin.hint.models');
 }
@@ -436,7 +698,7 @@ let failure = null;         // why the last download ended, shown until somethin
 function addonsOnly() {
   if (!$('flash').checked) return true;
   if (!inspection || inspection.path !== $('models').value.trim()) return false;
-  if (!$('sheetsage2').checked && !$('step15').checked && !$('step10').checked && !$('yue2').checked) return false;
+  if (!audioSelections().length && !$('sheetsage2').checked && !$('step15').checked && !$('step10').checked && !$('yue2').checked) return false;
   if (!(inspection.dit && inspection.decoder)) return false;
   if (mlx()) return inspection.drafter && Boolean(inspection.mlx_bits);
   return onboarding.recommended ? inspection.precisions.includes(formChoices().precision) : inspection.precisions.length > 0;
@@ -444,6 +706,7 @@ function addonsOnly() {
 
 const downloadRequest = () => ({
   addons_only: addonsOnly(),
+  audiocpp: audioSelections(),
   path: $('models').value.trim(),
   precision: mlx() ? (mlxBits() === 16 ? 'bf16' : `int${mlxBits()}`) : onboarding.recommended ? formChoices().precision : null,
   yue2: $('yue2').checked,
@@ -459,7 +722,7 @@ const amount = (bytes) => (bytes < 2 ** 30 ? `${Math.round(bytes / 2 ** 20)} MiB
 
 // A failure is {kind, message} from the native side, or anything else as text.
 function showOffer(error = failure) {
-  const runtimeOnly = offer?.needs_install && !offer.remaining_bytes;
+  const runtimeOnly = offer?.needs_install && !offer.remaining_bytes && !offer.unknown_size;
   $('download-title').textContent = t(runtimeOnly ? 'download.runtime' : 'download.title');
   const kind = error?.kind || (error ? 'other' : null);
   const hubName = (error?.source || radio('source')) === 'modelscope' ? t('download.modelscope') : 'Hugging Face';
@@ -473,8 +736,10 @@ function showOffer(error = failure) {
     $('token-row').hidden = false;
     if (kind === 'private') $('token').focus();
   }
-  $('download').disabled = !offer || (!offer.remaining_bytes && !offer.needs_install);
-  $('download').textContent = t(runtimeOnly ? 'download.runtime' : offer?.needs_install ? 'download.install' : 'download.begin');
+  const retry = !offer && Boolean(error);
+  $('download').disabled = !retry && (!offer || (!offer.remaining_bytes && !offer.needs_install));
+  $('download').textContent = t(retry ? 'retry' : runtimeOnly ? 'download.runtime'
+    : offer?.needs_install ? 'download.install' : 'download.begin');
   if (!offer) {
     $('download-size').textContent = '';
     $('download-text').textContent = error ? t('download.unavailable') : t('download.asking');
@@ -482,26 +747,47 @@ function showOffer(error = failure) {
   }
   setRadio('source', offer.source);
   $('source-choices').hidden = addonsOnly();
-  $('download-size').textContent = offer.remaining_bytes ? amount(offer.remaining_bytes) : '';
-  $('download-text').textContent = offer.remaining_bytes === 0
-    ? t('download.complete', { path: offer.path })
-    : t(offer.remaining_bytes < offer.bytes ? 'download.partly' : 'download.offer',
-      { folders: offer.folders.join(t('separator')), path: offer.path, remaining: amount(offer.remaining_bytes) });
+  // A partial size (e.g. just the engine) would understate the download.
+  $('download-size').textContent = !offer.unknown_size && offer.remaining_bytes ? amount(offer.remaining_bytes) : '';
+  const folders = (offer.folders || []).map(id => onboarding.audio_models?.[id]?.label || modelNames[id] || id).join(t('separator'));
+  if (offer.folders?.includes('audio.cpp')) {
+    // The engine is installed separately from the user's weights folder.
+    $('download-text').textContent = t('download.selection') + ' · ' + folders;
+    return;
+  }
+  const message = offer.unknown_size ? 'download.offer' : !offer.remaining_bytes ? 'download.complete'
+    : offer.remaining_bytes < offer.bytes ? 'download.partly' : 'download.offer';
+  $('download-text').textContent = t(message, { folders, path: offer.path, remaining: amount(offer.remaining_bytes) });
 }
 
 async function askOffer() {
   if (downloading) return;
   const question = ++asked;
+  if (!playableModels().length && !audioSelections().length) {
+    $('download-card').hidden = true;
+    return;
+  }
   $('download-card').hidden = false;
   offer = null;
   showOffer();
+  let timer;
   try {
-    const answer = await invoke('models_offer', { request: downloadRequest() });
+    // Mixed native installs can still need a remote listing. A stalled hub
+    // must leave a working Retry action, never a permanently disabled button.
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject({ kind: 'unreachable', message: t('download.unavailable') }), 30000);
+    });
+    const answer = await Promise.race([invoke('models_offer', { request: downloadRequest() }), timeout]);
     if (question !== asked) return;
     offer = answer;
     showOffer();
   } catch (error) {
-    if (question === asked) showOffer(error);
+    if (question === asked) {
+      failure = error;
+      showOffer(error);
+    }
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -537,18 +823,23 @@ async function followDownload() {
   const { progress } = status;
   if (status.running) {
     $('download-bar').style.width = `${progress.bytes ? (100 * progress.bytes_done) / progress.bytes : 0}%`;
-    $('download-message').textContent = status.installing || downloadMessage(progress);
+    const phase = progress.file?.startsWith('audio.cpp · ') ? 'audio.cpp' : t('step.models');
+    $('download-message').textContent = status.installing || phase + ' · ' + downloadMessage(progress);
     setTimeout(() => followDownload().catch((error) => { showDownloading(false); showOffer(error); }), 500);
     return;
   }
   showDownloading(false);
   if (status.path && !$('models').value.trim()) $('models').value = status.path;
-  await inspect();
   failure = status.error || null;
-  showOffer();
+  await inspect();
 }
 
 $('download').addEventListener('click', async () => {
+  if (!offer) {
+    failure = null;
+    await askOffer();
+    return;
+  }
   // Downloading into the default folder makes it the chosen one.
   if (!$('models').value.trim() && offer) $('models').value = offer.path;
   const request = downloadRequest();
@@ -570,12 +861,47 @@ $('download-stop').addEventListener('click', () => invoke('stop_download'));
 const changed = () => { failure = null; askOffer(); };
 document.querySelectorAll('input[name="source"]').forEach((input) => input.addEventListener('change', changed));
 $('token').addEventListener('change', changed);
-$('components').addEventListener('change', (event) => {
-  // Keep one playable family selected, including on a fresh installation.
-  if (!$('flash').checked && !$('step15').checked && !$('step10').checked && !$('yue2').checked) {
-    $(event.target.id === 'flash' ? 'step15' : 'flash').checked = true;
+$('catalog-search').addEventListener('input', filterCatalog);
+for (const id of ['catalog-language', 'catalog-size']) {
+  $(id).addEventListener('change', filterCatalog);
+}
+$('catalog-more').onclick = () => {
+  expanded = !expanded;
+  $('catalog-search').value = '';
+  $('catalog-language').value = '';
+  $('catalog-size').value = '';
+  filterCatalog();
+  if (expanded) $('catalog-search').focus({ preventScroll: true });
+};
+for (const kind of tasks) {
+  const tab = $('tab-' + kind);
+  tab.addEventListener('click', () => { selectTask(kind); showModels(); });
+  tab.addEventListener('keydown', (event) => {
+    if (!['ArrowRight', 'ArrowLeft', 'Home', 'End'].includes(event.key)) return;
+    event.preventDefault();
+    const visible = tasks.filter(name => !$('tab-' + name).hidden);
+    const forward = (event.key === 'ArrowRight') !== (document.documentElement.dir === 'rtl');
+    const next = visible[(visible.indexOf(kind) + (forward ? 1 : -1) + visible.length) % visible.length];
+    const target = event.key === 'Home' ? visible[0] : event.key === 'End' ? visible.at(-1) : next;
+    selectTask(target);
+    showModels();
+    $('tab-' + target).focus();
+  });
+}
+$('components').addEventListener('change', ({ target }) => {
+  if (target.id === 'startup-model' || target.id.startsWith('catalog-')) return;
+  // On first install, picking speech alone should not download Flash as well.
+  if (implicitFlash && target.checked && onboarding.audio_models?.[target.id]) $('flash').checked = false;
+  implicitFlash = false;
+  if (!playableModels().length && !audioSelections().length) {
+    showModels();
+    ++asked;
+    offer = null;
+    $('download-card').hidden = true;
+    return;
   }
-  showModels();
+  const id = { step15: 'ace-step-1.5', step10: 'ace-step-1.0' }[target.id] || target.id;
+  showModels(target.checked && modelNames[id] ? id : undefined);
   changed();
 });
 
@@ -593,6 +919,7 @@ async function showWizard() {
   $('step15').checked = request.has('step_lm') || (!explicit && launch.model === 'ace-step-1.5');
   $('yue2').checked = request.get('add') === 'yue2' || (!explicit && launch.model === 'yue2');
   $('flash').checked = !$('step15').checked && !$('step10').checked && !$('yue2').checked;
+  setupAudioCards(launch, explicit);
   setRadio('step-lm', request.get('step_lm') || launch.step_lm || '4B');
   setRadio('step-vae', request.get('step_vae') || launch.step_vae || 'official');
   setRadio('step-size', dit.startsWith('xl-') ? '4B' : '2B');
@@ -622,16 +949,18 @@ async function showWizard() {
 }
 
 function launchChoices() {
-  const saved = onboarding.settings.launch || {};
+  const saved = { ...onboarding.settings.launch };
   const step = stepChoices();
-  const selectedModels = [
-    $('flash').checked && 'flash',
-    $('yue2').checked && 'yue2',
-    step.step_lm && 'ace-step-1.5',
-    $('step10').checked && 'ace-step-1.0',
-  ].filter(Boolean);
+  const selected = playableModels();
+  const model = selected.includes($('startup-model').value) ? $('startup-model').value : selected[0];
+  if (onboarding.audio_models?.[model]) {
+    const version = onboarding.saved_engine?.[0] === model ? onboarding.saved_engine[1] : onboarding.audio_pin;
+    return { mode: 'auto', model: 'audiocpp', audiocpp: model, audiocpp_version: version };
+  }
+  delete saved.audiocpp;
+  delete saved.audiocpp_version;
   const shared = {
-    model: selectedModels.includes(saved.model) ? saved.model : selectedModels[0],
+    model,
     step_lm: step.step_lm || saved.step_lm,
     step_dit: step.step_dit || saved.step_dit,
     step_vae: step.step_vae || saved.step_vae,

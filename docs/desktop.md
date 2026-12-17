@@ -18,11 +18,21 @@ The first time, the desktop shows its setup steps before starting anything:
 
 1. **This computer**: the graphics card, its memory and the system memory, found without Python.
 2. **How the models will run**: the configuration chosen for the card (language-model precision, streamed or staged, the memory switches), with a note when it has not been run on a card of that size. On Apple silicon the only choice is streamed or staged. "Choose my own" opens the choices; a changed choice is saved as your own and "Back to the recommendation" drops it.
-3. **Model files**: the folder that holds `lm` (or `lm-int8`, `lm-int4`, `lm-fp8`, `lm-mxfp8`), `dit` and `decoder`; on Apple silicon `lm-mlx-4bit` (or `lm`), `drafter`, `dit` and `decoder`. The page says what it found there and, when the chosen precision is not installed, which one will be loaded instead. **Download the models** on the same step fetches what the chosen configuration loads, from Hugging Face or ModelScope, into that folder (or a default one when none is chosen); it shows the size first, can be stopped, and continues where it stopped. A private repository asks for an access token, which is used for the download and not saved.
+3. **Model files**: the folder that holds `lm` (or `lm-int8`, `lm-int4`, `lm-fp8`, `lm-mxfp8`), `dit` and `decoder`; on Apple silicon `lm-mlx-4bit` (or `lm`), `drafter`, `dit` and `decoder`. The page says what it found there and, when the chosen precision is not installed, which one will be loaded instead. **Download the models** on the same step fetches what the chosen configuration loads, from Hugging Face or ModelScope, into that folder (or a default one when none is chosen); it shows the size when known and lets you stop and resume. A private repository asks for an access token, which is used for the download and not saved.
 
 Setup lets you install several models together. ACE-Step 1.5 defaults to the 4B LM, 4B XL SFT DiT and official VAE. ScragVAE is optional. SheetSage2 + MERT transcribes reference songs. Each card links to its weight license.
 
-Click the model name next to **Compose** to see installed configurations. Pick one and confirm the service restart. The page keeps your description, lyrics and seed. A model pinned on the command line stays locked.
+If a download stays at 0% on macOS, check the active network’s **Proxies** settings. A Finder launch normally has no shell proxy variables. In that case, model downloads use the enabled system proxy for the destination protocol. For Hugging Face, check **Secure Web Proxy (HTTPS)** and retry. Local service connections stay direct.
+
+Choose **Songs**, **Speech** or **Sounds** in **Model files**. The Songs tab separates the recommended native models from audio.cpp. Open **More models** to search its catalog by model or package. Pick a variant on the card, such as Flash Q4 or Q8. Some packages require access from the publisher. **More** also lists tools for other tasks. Cards marked **Download only** can save files locally but cannot start a session in the composer.
+
+The desktop app includes the model catalog so you can browse it offline. Setup adds the pinned audio.cpp engine to the download plan once, when you select a model that uses it. Native models and download-only packages skip it. Setup verifies the engine checksum before installation and reuses the installed build across app updates with the same engine. You can switch between compatible installed builds in advanced settings.
+
+On a fresh installation, choosing an audio.cpp generator replaces the initial Flash selection. Select Flash again to install both. Choices stay checked across tabs. Use **Start with** to choose which model loads first. Setup stores packages and generation recipes under `audio.cpp/` in your model folder.
+
+In the composer, switch between **Songs**, **Speech** and **Sounds** above the editor. You can write a draft before choosing a model. Select an installed model and confirm the service restart, or open Setup to add one. The library and player stay shared. Voice, speed, tone and duration controls depend on the selected model.
+
+The page keeps your description, lyrics and seed. A model pinned on the command line stays locked.
 
 "Start" saves the choices to `settings.json` (`models`, `launch`, `onboarded`) and starts the service with them; the service applies them as described in [the service guide](../skills/acemusic/references/service.md#launch-configuration-chosen-for-the-gpu). Later launches go straight to the service. The fourth step, **Start**, shows the environment setup and the service start with the time taken and the log.
 
@@ -129,7 +139,8 @@ between requests; each song does not reinstall dependencies or reload ready mode
 
 ## Updates
 
-The client checks for a newer release a few seconds after it starts, and when asked:
+The client checks for a newer release a few seconds after it starts, once a day while it
+stays open, and when asked:
 **Check for Updates…** in the application and tray menus, or **Check now** under
 Settings → Updates on the music page. It reads `latest.json` from the latest GitHub
 Release. When a newer version is published a dialog offers **Install and Restart**,
@@ -140,6 +151,12 @@ opens the new version, which prepares its Python environment as for any upgrade.
 
 - **Check for a new version at start** (Settings → Updates, `check_updates` in
   `settings.json`) turns the check at start off; the menu item still works.
+- **Download updates automatically** (Settings → Updates in the desktop client,
+  `auto_download_updates`; off unless turned on) downloads a release an automatic check
+  finds and verifies its signature in the background, then offers **Restart and Install
+  Now** or **Install When I Quit**. While a song is being generated or waits in the queue
+  the dialog says so, since installing stops the service; a release left for later is
+  installed when the client quits. If you quit and keep the app’s own service running, installation waits for a later check.
 - A skipped version (`skipped_update`) is not offered at start again; asking from the menu
   offers it.
 - The request is an anonymous GET of the manifest; nothing about the computer is sent.
@@ -213,7 +230,14 @@ is required: the music page and small installation screen are plain HTML/CSS/Jav
 cargo install tauri-cli --version '^2' --locked
 python src/tools/build_desktop.py --debug --no-bundle   # compile a local development build
 python src/tools/build_desktop.py                     # build native installers
+# Local Apple silicon trial with an offline catalog and a separate engine.
+python src/tools/build_desktop.py --bundles app,dmg --audiocpp-local \
+  --audiocpp-dir "$HOME/.local/share/acemusic/audiocpp/97ec89001d49"
 ```
+
+Keep the generated `audio-metal-arm64-*.gz` in `src/desktop/src-tauri/target/aarch64-apple-darwin/engine/` until the first install. The local trial references that file on the build machine. For a smaller local image, run `hdiutil convert -format ULMO -tasks 2 -o trial.dmg "$DMG"` on the ad hoc DMG. Verify the resulting image before use.
+
+For distribution, replace `--audiocpp-local` with `--audiocpp-url "$HTTPS_RELEASE_DIRECTORY"`. Publish the exact generated gzip file at that URL under its original filename before distributing the app. The signed app carries the URL, size and SHA-256 of the unpacked executable. The engine download uses no model hub tokens. Build and sign the engine separately, and keep old assets available for previous app versions.
 
 The script builds `acemusic`, stages the target-specific Tauri sidecar, and builds the
 desktop app from the same checkout. `--target` selects a Rust target. Build installers

@@ -211,6 +211,8 @@ curl -s -X POST $ACE/api/sessions -d '{
 | `abc` | 布尔值 | `true`：生成音乐前先写乐谱 |
 | `music` | 布尔值 | `false`：只生成乐谱，不生成音频 |
 | `score` | 文本 | 按提供的 ABC 乐谱生成，省去模型写谱的步骤。乐谱中的速度、调性和拍号会写入构思。 |
+| `score_octaves` | -2 到 2 | 先把 `score` 的人声声部整体移动若干个八度，再按它生成，用于换一种嗓音翻唱：`1` 让女声唱男声的歌，`-1` 反过来。歌曲保存的是移动后的乐谱。 |
+| `score_semitones` | -12 到 12 | 先把整份 `score` 移调若干个半音再按它生成：调号、所有音符和和弦名一起移动。女声唱男声的歌，常见的是升四度或五度（5 或 7）。 |
 | `bpm`, `keyscale`, `timesignature` | 数值、文本、数值 | 覆盖构思中的速度、调性（`"B♭ major"`）和每小节拍数 |
 | `streaming` | 布尔值 | Flash 默认开启流式。ACE-Step 1.5 设为 `true` 可开启流式。YuE2 和 ACE-Step 1.0 仅支持整曲生成。 |
 | `batch` | 整数 | 要开始生成的歌曲数量，随机种子依次为 `seed`、`seed + 1`、…… |
@@ -485,12 +487,12 @@ curl -s -X POST $ACE/api/library/upload -H 'X-Filename: original.flac' --data-bi
 是否发布了更新的 ACE Music。`GET` 只报告已知信息，不访问网络：
 
 ```json
-{"current": "0.1.0", "auto": true, "skipped": null, "checked": true,
+{"current": "0.1.0", "auto": true, "auto_download": false, "skipped": null, "checked": true,
  "latest": "0.2.0", "available": true, "notes": null,
  "url": "https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/tag/v0.2.0", "error": null}
 ```
 
-服务启动后还没检查过时 `checked` 为 false；`latest`、`available`、`notes`、`url` 和 `error` 随检查结果一起返回。`POST` 保存 `auto`（启动时检查；`settings.json` 中的 `check_updates`）和 `skip`（不再提示的版本，或 `null`；`skipped_update`），带 `"check": true` 时立即检查：读取 Release 的 `latest.json`，没有时使用 GitHub 的 latest-release API。请求不携带这台电脑的任何信息。`ACEMUSIC_UPDATE_URL` 可指定其他清单，用于测试或镜像。
+服务启动后还没检查过时 `checked` 为 false；`latest`、`available`、`notes`、`url` 和 `error` 随检查结果一起返回。`POST` 保存 `auto`（启动时检查；`settings.json` 中的 `check_updates`）、`auto_download`（桌面客户端发现新版本时自己下载；`auto_download_updates`，默认关闭）和 `skip`（不再提示的版本，或 `null`；`skipped_update`），带 `"check": true` 时立即检查：读取 Release 的 `latest.json`，没有时使用 GitHub 的 latest-release API。请求不携带这台电脑的任何信息。`ACEMUSIC_UPDATE_URL` 可指定其他清单，用于测试或镜像。
 
 <a id="performance-profile"></a>
 

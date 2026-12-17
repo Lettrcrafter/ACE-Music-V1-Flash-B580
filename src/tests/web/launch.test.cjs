@@ -114,8 +114,14 @@ test('ACE-Step has one selector and keeps both Flash tuning and CLI overrides', 
 
 test('the composer identifies the running model independently of pending settings', () => {
   const page = context();
+  page.lastInfo = { model: 'flash' };
   const button = page.$('generation-model');
   const details = page.$('model-details');
+  const licenses = page.$('model-license-links');
+  licenses.dataset = {};
+  licenses.replaceChildren = (...items) => { licenses.items = items; };
+  page.document.createElement = () => ({});
+  vm.runInContext(fs.readFileSync(path.resolve(__dirname, '../../desktop/launcher/licenses.js'), 'utf8'), page);
   button.setAttribute = (key, value) => { button[key] = value; };
   const panel = page.$('model-switcher');
   panel.hidden = true;
@@ -128,6 +134,7 @@ test('the composer identifies the running model independently of pending setting
   assert.equal(button.hidden, true);
   page.showRunningModel({readiness:'ready', lm_backend:'mlx', audio_backend:'mlx', flash_precision:'4-bit'});
   assert.equal(button.textContent, 'Flash');
+  assert.match(licenses.items[0].href, /Flash\/blob\/main\/LICENSE$/);
   button.onclick();
   assert.equal(details.textContent, 'Flash LM → DiT → Decoder · MLX · 4-bit');
   assert.equal(button['aria-expanded'], 'true');
@@ -147,6 +154,50 @@ test('the composer identifies the running model independently of pending setting
     assert.equal(button.textContent, 'ACE-Step 1.5' + (xl ? ' XL' : '') + ' · ' + variant);
     assert.ok(details.textContent.startsWith('0.6B LM → ' + (xl ? '4B' : '2B')));
   }
+  page.showRunningModel({ model:'audiocpp', family:'kokoro_tts', audiocpp:'kokoro', audio_kind:'tts' });
+  assert.match(licenses.items[0].href, /audio\.cpp\/blob\/[a-f0-9]{40}\/LICENSE$/);
+  assert.match(licenses.items[1].href, /#kokoro_tts$/);
+  assert.match(licenses.items[2].href, /espeak-ng/);
+});
+
+test('LoRA uses the running model for discovery and retains tuning on load and unload', async () => {
+  const page = context();
+  const saved = { mode: 'manual', model: 'yue2', precision: 'int8', lora: '/private/a.safetensors', lora_scale: 0.75 };
+  const requests = [];
+  let restarts = 0;
+  Object.assign(page, {
+    lastInfo: {model: 'yue2'}, t: key => key, serverText: String,
+    reloadAfterRestart() { restarts++; },
+    async api(route, data) {
+      if (route === '/api/launch') return { json: () => ({saved}) };
+      assert.equal(route, '/api/settings');
+      if (data) requests.push(data.launch);
+      return { json: () => ({ models: '/models', audio: '/audio' }) };
+    },
+  });
+  page.$('lora-dialog').showModal = () => {};
+  page.$('lora-path').focus = () => {};
+  vm.runInContext(source.slice(source.indexOf('function generationModel('), source.indexOf('const wholeSongModel=')), page);
+  await page.$('lora-open').onclick();
+  const link = new URL(page.$('lora-community').href);
+  assert.equal(link.searchParams.get('search'), 'YuE2 LoRA');
+  assert.equal(page.$('lora-path').value, saved.lora);
+  assert.equal(page.$('lora-scale').value, 0.75);
+  page.$('lora-path').value = ' /new/style.safetensors ';
+  page.$('lora-scale').value = '0.5';
+  await page.$('lora-form').onsubmit({ preventDefault() {} });
+  assert.deepEqual({...requests[0]}, {...saved, lora: '/new/style.safetensors', lora_scale: 0.5});
+  await page.$('lora-open').onclick();
+  await page.$('lora-remove').onclick();
+  assert.equal(requests[1].lora, null);
+  assert.equal('lora_scale' in requests[1], false);
+  assert.equal(requests[1].precision, 'int8');
+  assert.equal(restarts, 2);
+
+  page.lastInfo = { model: 'ace-step-1.5', step_dit: 'xl-sft' };
+  await page.$('lora-open').onclick();
+  const xl = new URL(page.$('lora-community').href);
+  assert.equal(xl.searchParams.get('search'), 'acestep-1.5-xl-sft LoRA');
 });
 
 test('only ACE-Step 1.5 offers a streaming choice among additional models', () => {
@@ -294,4 +345,120 @@ test('YuE2 uses the same segmented radio controls as Flash and sends the backend
   assert.deepEqual(radios.map(match=>match[1]),['full','melody','off']);
   assert.deepEqual(radios.filter(match=>match[2].includes('checked')).map(match=>match[1]),['full']);
   assert.match(radios[2][2], /id="yue2-direct"/);
+});
+
+test('audio.cpp respects the pin, saved build, compiled families and CLI ownership', () => {
+  const page = context();
+  const controls = source.slice(source.indexOf('function installedChoices('), source.indexOf('function switchLabel('));
+  vm.runInContext(controls, page);
+  const found = {
+    flash:true, step15:[],
+    audiocpp:{
+      recommended:'stable', versions:['stable','other'],
+      models:{voice:'tts', rain:'sfx', pop:'music'},
+      supported:{stable:['pop','voice'], other:['rain']},
+    },
+  };
+  const choices = launch => Array.from(page.installedChoices(found,launch), c=>c.audiocpp||c.model);
+  assert.deepEqual(choices({}), ['flash','pop','voice']);
+  assert.deepEqual(choices({saved:{audiocpp_version:'other'}}), ['flash','rain']);
+  assert.deepEqual(choices({model_source:'cli'}), []);
+  found.audiocpp.versions=['other'];
+  assert.deepEqual(choices({}), ['flash']);
+});
+
+test('task previews only offer matching models and do not restart the service', async () => {
+  const page = context();
+  const rows = [];
+  const calls = [];
+  const inventory = {
+    flash: true, step15: [],
+    audiocpp: {
+      recommended: 'stable', versions: ['stable'],
+      models: {supertonic: 'tts', 'moss-sfx': 'sfx'},
+    },
+  };
+  Object.assign(page, {
+    DESKTOP_CLIENT: true, t: key => key, serverText: String,
+    async api(path, data) {
+      calls.push([path, data]);
+      return {json: () => path === '/api/launch' ? {model: 'flash'} : inventory};
+    },
+  });
+  page.document.querySelector = () => null;
+  page.document.createElement = tag => ({
+    tag, append(value) { this.textContent = value; },
+  });
+  page.$('generation-model').setAttribute = () => {};
+  Object.assign(page.$('installed-models'), {
+    replaceChildren() { rows.length = 0; },
+    append(row) { rows.push(row); },
+  });
+  vm.runInContext(source.slice(source.indexOf('function generationModel('),
+    source.indexOf('const wholeSongModel=')), page);
+  for (const [task, name] of [['tts', 'Supertonic 3'], ['sfx', 'MOSS SoundEffect v2']]) {
+    await page.openTaskModels(task, true);
+    assert.deepEqual(rows.map(row => row.textContent), ['audio.cpp', name]);
+    assert.equal(page.$('add-task-model').hidden, false);
+  }
+  assert.equal(calls.length, 4);
+  assert.ok(calls.every(([path, data]) => !data && ['/api/launch', '/api/models/installed'].includes(path)));
+});
+
+test('speech and effects use the model fields and keep their drafts apart', () => {
+  const page = context();
+  const controls = source.slice(source.indexOf('const draftKey='), source.indexOf('function showModelReadiness('));
+  const label = {dataset:{}};
+  function element() {
+    const row={querySelector:()=>label};
+    return {dataset:{},value:'',closest:()=>row, append(){},add(){}};
+  }
+  const form=page.$('form');
+  form.elements={caption:element(),lyrics:element(),duration:element(),max_duration:element(),seed:element()};
+  const entries = new Map([['acemusic-restart-draft-tts', JSON.stringify({caption:'hello',lyrics:'',seed:'7'})]]);
+  Object.assign(page, {
+    t:key=>key,language:'en',
+    sessionStorage:{getItem:key=>entries.get(key)||null,removeItem:key=>entries.delete(key)},
+  });
+  page.document.createElement=element;
+  page.$('compose-title').dataset={};
+  const fields=page.$('audio-task-fields');
+  let inputs=[];
+  Object.assign(fields,{
+    dataset:{},replaceChildren(){inputs=[];},append(){},
+    querySelectorAll:()=>inputs,
+  });
+  page.document.createElement=tag=>{
+    const control=element();
+    if(tag==='input') inputs.push(control);
+    return control;
+  };
+  vm.runInContext(controls,page);
+  page.restoreTaskDraft('sfx');
+  assert.equal(form.elements.caption.value,'');
+  const effect={
+    audiocpp:'rain',audio_kind:'sfx',supports_duration:true,duration_max:30,
+    audiocpp_fields:{negative_prompt:{type:'string',max_length:512}},
+  };
+  page.audioTaskFields(effect);
+  assert.equal(label.textContent,'task.effect');
+  assert.equal(form.elements.lyrics.disabled,true);
+  assert.equal(page.$('plan-editor').hidden,false);
+  assert.equal(form.elements.duration.max,'30');
+  inputs[0].value='speech';
+  page.audioTaskFields(effect);
+  assert.equal(page.audioTaskOptions().negative_prompt,'speech');
+  page.restoreTaskDraft('tts');
+  assert.equal(form.elements.caption.value,'hello');
+  page.audioTaskFields({
+    audiocpp:'voice',audio_kind:'tts',
+    audiocpp_fields:{speed:{type:'float',min:0.5,max:2,default:1.05}},
+  });
+  assert.equal(label.textContent,'task.text');
+  assert.equal(page.$('plan-editor').hidden,true);
+  assert.equal(page.audioTaskOptions().speed,1.05);
+  assert.equal(page.audioTaskOptions().negative_prompt,undefined);
+  page.audioTaskFields({audiocpp:'song',audio_kind:'music',supports_lyrics:true});
+  assert.equal(form.elements.lyrics.disabled,false);
+  assert.equal(page.$('random').hidden,false);
 });

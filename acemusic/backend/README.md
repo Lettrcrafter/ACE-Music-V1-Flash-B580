@@ -29,6 +29,8 @@ PYTHONPATH=. python src/tools/dev/check_pytorch_audio.py decoder \
   --reference reference-pcm.npy --out replay/pcm.npy
 ```
 
+For decoder comparisons, `peak_error` gives the zero-based stereo sample index, time in seconds and channel of the first largest absolute difference, or `null` for an exact match. Use it to find a section to inspect, not as a measure of audible quality.
+
 ## Run the PyTorch worker
 
 Run from the repository root. All backends read the same models directory, `models/` in this repository unless `--models` names another:
@@ -378,6 +380,8 @@ ACEMUSIC_TRITON_DEBUG=1 TRITON_CACHE_DIR=/tmp/triton-cache \
 ## Native Windows and 10 GB GPUs
 
 The same generation command runs on native Windows with a Windows build of vLLM. It was checked with vLLM 0.33.0 and PyTorch 2.14.0+cu130 on an RTX 3080. The JSON pipes between the coordinator and its workers are UTF-8 on every platform: each worker starts in Python's UTF-8 mode, so a plan holding a character the system code page lacks (gbk, cp1252, cp1251) is written and read as is. Set `VLLM_USE_FLASHINFER_SAMPLER=0` when the build has no FlashInfer. With uv, `uv sync --extra vllm` installs that environment for Python 3.13 from the sources named in `pyproject.toml`: the Windows vLLM wheel, the PyTorch build it is linked against, and tornado, which pyzmq needs under the Windows proactor event loop. On Linux the same extra takes the official vLLM wheel from PyPI. On Windows the DiT maps `weights.safetensors` through NumPy, because safetensors' PyTorch loader fails on files above 4 GiB there.
+
+If Windows rejects a long vLLM cache filename but accepts a short one in the same folder, the Flash worker disables vLLM AOT for that process and keeps regular `torch.compile`. A short, writable `VLLM_CACHE_ROOT` can also help. Explicit `VLLM_USE_AOT_COMPILE` settings take precedence. If EngineCore still exits, include the traceback following “EngineCore failed to start” in your report.
 
 Set `ACEMUSIC_LOW_VRAM=1` when the language model, the DiT and the audio decoder do not fit on the GPU together. Only one audio model is then on the GPU at a time: a text encoder while a condition is encoded, the DiT while it denoises a window, the audio decoder while it decodes one. The DiT and decoder wait as page-locked copies in host memory, so a return to the GPU is one upload (about 0.2 s for the DiT), and the audio worker's allocations are capped at `ACEMUSIC_AUDIO_VRAM_GIB` (default 4). The text encoders wait as the safetensors file mapping itself, with their embedding tables kept in host memory and only the rows a prompt uses uploaded: on a 16 GB machine their anonymous copies (2.8 GiB) were written to the page file while the language model loaded (in WSL), and reading them back took 4.3 s of the condition's 6.3 s. When a session starts the coordinator asks the audio worker to page them in (`{"prefetch_condition": true}`), overlapping that with Think. Decoder PCM under the cap is not bit-identical to the default path. Keep the sum of the two workers and everything else on the GPU below its physical memory: once Windows moves allocations to shared memory, both workers slow down by an order of magnitude.
 

@@ -7,11 +7,15 @@ process invocation, environment isolation, retries and concurrent installation.
 import json
 import os
 import platform
+import shutil
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+
+from acemusic.host.windows_cache import _long_rename_fails, configure_vllm_cache
 
 ROOT = Path(__file__).resolve().parents[2]
 BINARY = ROOT / "target/debug/acemusic"
@@ -55,6 +59,53 @@ else:
 )
 python.chmod(0o755)
 """
+
+
+class WindowsCompileCacheTest(unittest.TestCase):
+    def test_probe_cleans_up_on_this_filesystem(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "vllm-cache-for-a-long-user-name"
+            limited = _long_rename_fails(root)
+            self.assertFalse(list(root.iterdir()))
+            if sys.platform != "win32":
+                self.assertFalse(limited)
+
+    def test_only_a_length_failure_selects_the_non_aot_path(self):
+        original = Path.replace
+        attempts = []
+
+        def limited(source, target):
+            attempts.append(target)
+            if len(str(target)) >= 260:
+                error = OSError("path too long")
+                error.winerror = 3
+                raise error
+            return original(source, target)
+
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ):
+            root = Path(directory) / "long-user-name" / ".cache" / "vllm"
+            os.environ["VLLM_CACHE_ROOT"] = str(root)
+            for name in ("VLLM_USE_AOT_COMPILE", "VLLM_DISABLE_COMPILE_CACHE", "VLLM_FORCE_AOT_LOAD"):
+                os.environ.pop(name, None)
+            with patch.object(sys, "platform", "win32"):
+                with patch.object(Path, "replace", side_effect=PermissionError):
+                    configure_vllm_cache()
+                    self.assertNotIn("VLLM_USE_AOT_COMPILE", os.environ)
+                with patch.object(Path, "replace", limited):
+                    configure_vllm_cache()
+                    self.assertEqual(os.environ["VLLM_USE_AOT_COMPILE"], "0")
+                    self.assertEqual(len(attempts), 2)
+                    self.assertEqual(attempts[-1].name, "short")
+                    os.environ["VLLM_USE_AOT_COMPILE"] = "1"
+                    configure_vllm_cache()
+                    self.assertEqual(os.environ["VLLM_USE_AOT_COMPILE"], "1")
+                    self.assertEqual(len(attempts), 2)
+            self.assertFalse(list(root.iterdir()))
+
+    def test_non_windows_does_not_touch_the_cache(self):
+        with patch.object(sys, "platform", "linux"), patch("acemusic.host.windows_cache._long_rename_fails") as probe:
+            configure_vllm_cache()
+            probe.assert_not_called()
 
 
 @unittest.skipUnless(os.name == "posix", "the fake interpreter uses a POSIX executable script")
@@ -115,6 +166,37 @@ class RuntimeInstallTest(unittest.TestCase):
         self.assertEqual(len(self.calls()), 1)
         self.assertEqual(keep.read_bytes(), b"existing song")
 
+    def test_native_cli_ignores_unrelated_sibling_python(self):
+        directory = self.root / "native bin"
+        directory.mkdir()
+        binary = directory / "acemusic"
+        shutil.copy2(BINARY, binary)
+        sibling = directory / "python"
+        sibling.write_text("#!/bin/sh\nexit 1\n")
+        sibling.chmod(0o755)
+        # Simulate a new native release beside an unrelated Python. With no
+        # weights, serve should stop at preflight after preparing the runtime.
+        result = subprocess.run(
+            [
+                str(binary),
+                "serve",
+                "--port", "0",
+                "--model", "flash",
+                "--models", str(self.root / "models"),
+                "--out", str(self.root / "songs"),
+            ],
+            cwd=self.root,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("fixture dependency progress", result.stderr)
+        self.assertEqual(len(self.calls()), 1)
+        self.assertTrue(list((self.root / "runtime").glob("*/ready")))
+        self.assertEqual(sibling.read_text(), "#!/bin/sh\nexit 1\n")
+
     def test_model_directories_do_not_change_the_flash_installation(self):
         models = self.root / "models"
         (models / "yue2").mkdir(parents=True)
@@ -154,6 +236,45 @@ class RuntimeInstallTest(unittest.TestCase):
         self.assertEqual(report["folders"].count("step15/scragvae"), 1)
         self.assertTrue(all(name.startswith("step15") for name in report["folders"]))
         self.assertFalse((self.root / "step15").exists())
+
+    def test_download_preview_inherits_saved_recipe_without_changing_settings(self):
+        path = self.root / "config/acemusic/settings.json"
+        path.parent.mkdir(parents=True)
+        models = self.root / "user models"
+        original = json.dumps(
+            {
+                "models": str(models),
+                "audio": str(self.root / "songs"),
+                "launch": {
+                    "model": "ace-step-1.5",
+                    "step_lm": "0.6B",
+                    "step_dit": "turbo",
+                    "step_vae": "scragvae",
+                    "mode": "off",
+                    "loop_depth": 3,
+                },
+            }
+        )
+        path.write_text(original, encoding="utf-8")
+        command = [str(BINARY), "download", "--dry-run", "--json"]
+        env = dict(self.env, HF_ENDPOINT="http://127.0.0.1:1")
+        result = subprocess.run(
+            command, cwd=self.root, env=env, capture_output=True, text=True, check=True, timeout=10,
+        )
+        report = json.loads(result.stdout)
+        self.assertEqual(Path(report["models"]), models)
+        self.assertEqual(
+            (report["step_lm"], report["step_dit"], report["step_vae"]),
+            ("0.6B", ["turbo"], "scragvae"),
+        )
+        self.assertGreater(report["remaining_bytes"], 0)
+        self.assertFalse(models.exists())
+        self.assertEqual(path.read_text(encoding="utf-8"), original)
+        override = subprocess.run(
+            [*command, "--model", "yue2"], cwd=self.root, env=env, capture_output=True, text=True, check=True, timeout=10,
+        )
+        self.assertEqual(json.loads(override.stdout)["model"], "yue2")
+        self.assertEqual(path.read_text(encoding="utf-8"), original)
 
     def launch_until_preflight(self, *args, **environment):
         # No weights: the native launcher must stop at preflight, before any model loads.
