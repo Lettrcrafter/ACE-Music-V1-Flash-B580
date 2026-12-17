@@ -1,5 +1,5 @@
 ﻿<h1 align="center">ACE Music V1 Flash — Intel Arc B580 (XPU) Tuning & Instrumental Production Guide</h1>
-<h3 align="center">Up to 5.57× Faster Than Vulkan (2.76× Real-Time) on a $249 Intel Arc B580 12 GB — Built for Local 48 kHz Instrumental Production (v0.3.1)</h3>
+<h3 align="center">Up to 5.57× Faster Than Vulkan (2.76× Real-Time) on an Intel Arc B580 12 GB — Built for Local 48 kHz Instrumental Production (v0.3.1)</h3>
 
 > **Disclaimer — Focused on Instrumental Music:** This repository, its B580 tuning presets, and its production guide are **specifically focused on generating studio-grade instrumental music**. While ACE Music v1 Flash excels at 48 kHz lossless instrumentals, **AI-generated vocals still contain noticeable AI artifacts** (high-frequency fuzz, sibilant buzz, and synthetic phrasing quirks). For release-quality vocal songs, export clean lossless `.flac` instrumentals and track real human vocals or dedicated vocal stems in your DAW.
 
@@ -54,7 +54,7 @@ Click any thumbnail or video link below to watch/download the **1920×1080 60-se
 
 ## Business & Content Creation Use Cases (Audio-Only Examples)
 
-Running **ACE Music v0.3.1 + King Balance** locally on a `$249` Intel Arc B580 lets podcasters, YouTubers, agencies, and indie studios generate unlimited custom **48 kHz lossless** beds in **22–34 seconds** — zero stock-music subscription fees, zero per-track licensing waits, and complete control over BPM, key, and duration:
+Running **ACE Music v0.3.1 + King Balance** locally on an Intel Arc B580 12 GB (`$249` MSRP / `~$600–$800` current street) lets podcasters, YouTubers, agencies, and indie studios generate unlimited custom **48 kHz lossless** beds in **22–34 seconds** — zero stock-music subscription fees, zero per-track licensing waits, and complete control over BPM, key, and duration:
 
 | Business Use Case | Generated On B580 | Broadcast Metrics | Why It Works | Audio-Only Example (320k MP3) |
 | :--- | :---: | :---: | :--- | :---: |

@@ -1,6 +1,6 @@
 # ACE Music V1 Flash vs. King Balance Preview — Multi-Genre Video Comparisons & Business Use-Case Playbook
 
-> **Hardware & Runtime:** All 14 audio tracks (10 A/B comparison tracks + 4 business use-case beds) were generated locally on a **$249 Intel Arc B580 12 GB** running **ACE Music `v0.3.1`** with our B580 PyTorch XPU fork (`Mode=xpu`, `INT4`, `LoopDepth=2`, `sampler=midpoint`, `steps=16`, `no-abc` mode).
+> **Hardware & Runtime:** All 14 audio tracks (10 A/B comparison tracks + 4 business use-case beds) were generated locally on an **Intel Arc B580 12 GB** (`$249` launch MSRP / `~$600–$800` street) running **ACE Music `v0.3.1`** with our B580 PyTorch XPU fork (`Mode=xpu`, `INT4`, `LoopDepth=2`, `sampler=midpoint`, `steps=16`, `no-abc` mode).
 >
 > **Scope Reminder:** All benchmarks and examples below focus strictly on **48 kHz lossless instrumental production**. AI vocals still carry noticeable high-frequency artifacts; export clean `.flac` instrumentals for real human tracking or standalone creator beds.
 
@@ -81,7 +81,7 @@ Each 60-second `1920×1080` video plays **30 seconds of Base Flash (A)** followe
 
 ## Part 3: 4 Business & Content Creation Use Cases (Audio-Only Examples)
 
-You don't need cloud credits, monthly stock-library fees, or third-party stems to score podcasts, YouTube videos, client explainers, or product launches. On a single **$249 Intel Arc B580**, **ACE Music `v0.3.1` + King Balance** generates broadcast-ready (`~-15.5 LUFS`, `16–17 dB` crest headroom, `48 kHz` stereo FLAC) instrumental beds in **22–34 seconds each**.
+You don't need cloud credits, monthly stock-library fees, or third-party stems to score podcasts, YouTube videos, client explainers, or product launches. On a single **Intel Arc B580 12 GB**, **ACE Music `v0.3.1` + King Balance** generates broadcast-ready (`~-15.5 LUFS`, `16–17 dB` crest headroom, `48 kHz` stereo FLAC) instrumental beds in **22–34 seconds each**.
 
 ### Use Case 1: Podcast Intro & Show Bumper Music
 - **Audio-Only Example (320k MP3):** [`01_podcast_intro_bumper.mp3` (1.7 MB)](https://github.com/Lettrcrafter/ACE-Music-V1-Flash-B580/releases/download/v0.3.1-b580-showcase/01_podcast_intro_bumper.mp3)
