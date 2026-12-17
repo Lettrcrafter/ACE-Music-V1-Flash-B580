@@ -1,5 +1,7 @@
 # Producing Studio-Grade Instrumental Music with ACE Music v1 Flash on Intel Arc B580
 
+> **Disclaimer — Instrumental Focus:** This guide and our B580 tuning presets are **specifically focused on instrumental music production**. While ACE Music v1 Flash generates impressive studio-grade instrumentals, **AI-generated singing vocals still exhibit audible AI artifacts** (high-frequency fuzz, sibilant buzz, and synthetic phrasing quirks). For release-quality songs, we recommend exporting clean 48 kHz lossless `.flac` instrumentals and tracking live human vocals or dedicated vocal stems over them in your DAW.
+
 A practical, creator-tested workflow for generating clean, structured, **48 kHz lossless stereo instrumental tracks** locally on a `$249` Intel Arc B580—fast enough (`~13 s` for a 30 s sketch, `~32 s` for a 90 s arrangement, `~2.6 min` for a 6 m 30 s epic) to iterate like a real studio session.
 
 ---

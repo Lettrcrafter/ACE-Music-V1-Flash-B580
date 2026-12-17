@@ -78,10 +78,12 @@ def resolve_seed(seed):
 
 def validate_options(values: dict) -> dict:
     """Validate request controls before starting any model."""
+    abc_default = os.environ.get("ACEMUSIC_DEFAULT_ABC", "1").strip().lower() not in ("0", "false", "no", "off")
+    raw_abc = values.get("abc")
     out = {
         "caption": str(values.get("caption") or "").strip(),
         "lyrics": str(values.get("lyrics") or "").strip(),
-        "abc": bool(values.get("abc", True)),
+        "abc": abc_default if raw_abc in (None, "") else bool(raw_abc),
         "music": bool(values.get("music", True)),
     }
     if not out["caption"] or len(out["caption"]) + len(out["lyrics"]) > 4096:

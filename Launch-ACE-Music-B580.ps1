@@ -8,6 +8,12 @@ param(
     [ValidateSet(1, 2, 3)]
     [int]$LoopDepth = 2,
 
+    [ValidateSet("flash", "king-balance")]
+    [string]$Model = "flash",
+
+    [string]$ModelsDir = "",
+
+    [switch]$Restart,
     [switch]$WebOnly,
     [switch]$ServiceOnly
 )
@@ -15,7 +21,20 @@ param(
 $ErrorActionPreference = "Stop"
 
 $RepoDir = $PSScriptRoot
-$ModelsDir = Join-Path $RepoDir "models"
+if (-not $ModelsDir) {
+    if ($Model -eq "king-balance") {
+        $ModelsDir = @(
+            $env:ACEMUSIC_KING_BALANCE_DIR,
+            (Join-Path $RepoDir "models-king-balance"),
+            (Join-Path $env:USERPROFILE ".cache\acemusic_king_balance")
+        ) | Where-Object { $_ -and (Test-Path (Join-Path $_ "lm\model.safetensors")) } | Select-Object -First 1
+        if (-not $ModelsDir) {
+            throw "King Balance model weights not found. Run .\Install-King-Balance-B580.ps1 first (or pass -ModelsDir)."
+        }
+    } else {
+        $ModelsDir = Join-Path $RepoDir "models"
+    }
+}
 $OutDir = Join-Path $RepoDir "outputs"
 $AcemusicExe = @(
     (Join-Path $env:USERPROFILE ".local\bin\acemusic.exe"),
@@ -50,6 +69,7 @@ $env:ACEMUSIC_LM_CONTEXT = "24576"
 $env:ACEMUSIC_CAPTION_MODE = "hybrid"
 $env:ACEMUSIC_VOCAL_PROMPT_BLEND = "0.20"
 $env:ACEMUSIC_LOOP_DEPTH = "$LoopDepth"
+$env:ACEMUSIC_DEFAULT_ABC = if ($Model -eq "king-balance") { "0" } else { "1" }
 
 switch ($Mode) {
     "xpu" {
@@ -106,15 +126,24 @@ try {
 }
 
 $EffectiveBits = if ($Mode -in @("xpu-int8", "xpu-staged-int8")) { 8 } else { $Bits }
+if ($Running -and $Restart) {
+    Write-Host "Stopping existing ACE Music service to switch configuration (Model=$Model, Mode=$Mode)..." -ForegroundColor Yellow
+    & $AcemusicExe service stop | Out-Null
+    Start-Sleep -Seconds 2
+    $Running = $false
+}
 if (-not $Running) {
-    Write-Host "Starting ACE Music B580 service (Mode=$Mode, Bits=$EffectiveBits)..." -ForegroundColor Cyan
+    Write-Host "Starting ACE Music B580 service (Model=$Model, Mode=$Mode, Bits=$EffectiveBits, ModelsDir=$ModelsDir)..." -ForegroundColor Cyan
+    if ($Model -eq "king-balance") {
+        Write-Host "  Note: king-balance-preview is tuned for no-abc mode (keep ABC Score OFF in Compose)." -ForegroundColor Yellow
+    }
     $cmd = @("service", "start") + $ServiceArgs + @("--models", $ModelsDir, "--out", $OutDir)
     & $AcemusicExe @cmd
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to start ACE Music service (exit $LASTEXITCODE)."
     }
 } else {
-    Write-Host "ACE Music service is already running at $ServiceUrl" -ForegroundColor Green
+    Write-Host "ACE Music service is already running at $ServiceUrl (pass -Restart to switch Model/Mode)" -ForegroundColor Green
 }
 
 if ($ServiceOnly) {

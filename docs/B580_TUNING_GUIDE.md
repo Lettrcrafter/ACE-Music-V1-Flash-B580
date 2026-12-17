@@ -94,7 +94,24 @@ Stop the background service cleanly anytime with:
 
 ---
 
-## 5. Troubleshooting on Windows 11 + Intel Arc B580
+## 5. Optional Community Model Swap: `king-balance-preview`
+
+This fork also supports dropping in **[`longyu1315/king-balance-preview`](https://huggingface.co/longyu1315/king-balance-preview)** (`ace-music-v1-flash-community-license`), a community LM fine-tune of ACE Music v1 Flash trained with a multimodal preference-distribution objective for stronger spatial soundstage, richer instrumental texture, and ~2× higher within-prompt stylistic diversity.
+
+Because `king-balance-preview` only updates the `lm/` weights (`~3.93 GB`), the included installer links your existing `dit/`, `decoder/`, and `drafter/` directories via Windows junctions (saving ~6 GB of disk space) and runs through the same on-the-fly INT4/INT8 B580 XPU path:
+
+```powershell
+# 1. Download LM-only overlay (~3.93 GB) and link shared dit/decoder weights
+.\Install-King-Balance-B580.ps1
+
+# 2. Launch with King Balance active (defaults API/CLI to no-abc mode; keep ABC Score OFF in Compose)
+.\Launch-ACE-Music-B580.ps1 -Mode xpu -Bits 4 -Model king-balance -Restart
+# (Or double-click Launch-ACE-Music-B580-KingBalance.bat)
+```
+
+---
+
+## 6. Troubleshooting on Windows 11 + Intel Arc B580
 
 - **`torch.xpu.is_available()` returns `False`**: Update to the latest Intel Arc Graphics WHQL driver for Windows 11, then re-run `.\Setup-ACE-Music-B580.ps1`.
 - **Sudden slowdown mid-song (WDDM shared-RAM cliff)**: Check Task Manager → Performance → GPU → Dedicated GPU Memory. If Chrome, Discord, or a game is consuming >`2.5 GiB` VRAM, switch from `-Mode xpu` to `-Mode xpu-lowvram` (`6.14 GiB` peak) or `-Mode xpu-staged` (`7.39 GiB` peak).
