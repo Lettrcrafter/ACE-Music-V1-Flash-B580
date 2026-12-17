@@ -1,0 +1,94 @@
+{
+  "name": "ACE Music v1 Flash — B580 Instrumental Starter Presets",
+  "description": "Curated multi-genre instrumental prompt recipes verified for clean non-vocal structure and tight musical pocket on Intel Arc B580 (48 kHz stereo FLAC).",
+  "presets": [
+    {
+      "id": "synth_pop_pocket",
+      "name": "Upbeat Synth-Pop Pocket (96 BPM)",
+      "genre": "Indie Synth-Pop",
+      "bpm": 96,
+      "key": "A minor / C major",
+      "duration_sec": 90,
+      "loop_depth": 2,
+      "caption": "Instrumental upbeat modern indie synth-pop groove at 96 BPM in A minor, tight punchy acoustic-electronic pocket drums with crisp snare backbeats on 2 and 4, warm round electric bassline, lush stereo Juno analog polysynth pads, subtle clean rhythmic muted electric guitar arpeggios, wide studio headroom, no vocals, no singing.",
+      "lyrics": "[Instrumental]\n\n[Intro]\n\n[Verse]\n\n[Chorus]\n\n[Bridge]\n\n[Chorus]\n\n[Outro]"
+    },
+    {
+      "id": "cinematic_hybrid_score",
+      "name": "Cinematic Hybrid Trailer Score (110 BPM)",
+      "genre": "Cinematic Orchestral",
+      "bpm": 110,
+      "key": "D minor",
+      "duration_sec": 120,
+      "loop_depth": 3,
+      "caption": "Instrumental widescreen cinematic hybrid orchestral score at 110 BPM in D minor, intimate felt piano ostinato opening into sweeping legato cellos and violas, deep taiko percussion and brass swells, subtle modular analog sub-pulse, grand concert hall reverb, dramatic dynamic arc from quiet tension to triumphant climax, purely instrumental, no choir, no vocals.",
+      "lyrics": "[Instrumental]\n\n[Intro]\n\n[Build]\n\n[Main Theme]\n\n[Breakdown]\n\n[Climax]\n\n[Outro]"
+    },
+    {
+      "id": "melodic_metal_shred",
+      "name": "Nordic Melodic Metal Instrumental (168 BPM)",
+      "genre": "Melodic Metal",
+      "bpm": 168,
+      "key": "D harmonic minor",
+      "duration_sec": 120,
+      "loop_depth": 2,
+      "caption": "Instrumental melodic death metal / neoclassical shred track at 168 BPM in D minor, razor-tight dual-tracked high-gain rhythm guitars with palm-muted gallops, soaring twin harmonized lead guitar melodies, fast double-kick studio metal drums, articulate picked bass, subtle atmospheric winter synth pad in chorus, crisp modern Scandinavian metal mix, strictly instrumental, no vocals.",
+      "lyrics": "[Instrumental]\n\n[Intro]\n\n[Main Riff]\n\n[Chorus Theme]\n\n[Guitar Solo]\n\n[Chorus Theme]\n\n[Outro]"
+    },
+    {
+      "id": "lofi_rhodes_chillhop",
+      "name": "Late-Night Rhodes & Vinyl Chillhop (82 BPM)",
+      "genre": "Lo-Fi / Neo-Soul",
+      "bpm": 82,
+      "key": "E flat major",
+      "duration_sec": 90,
+      "loop_depth": 2,
+      "caption": "Instrumental warm late-night lo-fi neo-soul beat at 82 BPM in E flat major, lush Rhodes Mark I electric piano jazz seventh chords with subtle tremolo, swung dusty boom-bap brushed snare and mellow kick pocket, deep smooth upright bass, soft warm tape saturation and faint vinyl crackle, intimate dry living-room warmth, purely instrumental, no vocals.",
+      "lyrics": "[Instrumental]\n\n[Intro]\n\n[Groove A]\n\n[Rhodes Solo]\n\n[Groove B]\n\n[Outro]"
+    },
+    {
+      "id": "liquid_dnb_euphoric",
+      "name": "Euphoric Liquid Drum & Bass (174 BPM)",
+      "genre": "Liquid DnB",
+      "bpm": 174,
+      "key": "F# minor",
+      "duration_sec": 120,
+      "loop_depth": 2,
+      "caption": "Instrumental euphoric liquid drum and bass at 174 BPM in F# minor, crisp rolling breakbeat percussion with shimmering ride cymbals, deep warm Reese sub-bass gliding smoothly underneath, atmospheric glassy piano chords, lush dreamy stereo synth pads, clean club-ready stereo imaging with sparkling top end, strictly instrumental, no vocals.",
+      "lyrics": "[Instrumental]\n\n[Intro]\n\n[Build]\n\n[Drop]\n\n[Breakdown]\n\n[Drop]\n\n[Outro]"
+    },
+    {
+      "id": "tokyo_city_pop_funk",
+      "name": "1980s Tokyo City Pop Funk (116 BPM)",
+      "genre": "City Pop / Funk",
+      "bpm": 116,
+      "key": "G major",
+      "duration_sec": 90,
+      "loop_depth": 2,
+      "caption": "Instrumental 1980s Japanese city pop and jazz-funk groove at 116 BPM in G major, bright chorus-drenched clean Stratocaster rhythm guitar comping, bouncy slap electric bass, crisp gated studio drums, glossy Yamaha DX7 bell electric piano, punchy brass stabs in the chorus, sunny analog studio mix, purely instrumental, no vocals.",
+      "lyrics": "[Instrumental]\n\n[Intro]\n\n[Verse Groove]\n\n[Chorus]\n\n[Synth Solo]\n\n[Chorus]\n\n[Outro]"
+    },
+    {
+      "id": "acoustic_fingerstyle_folk",
+      "name": "Warm Acoustic Fingerstyle & Strings (92 BPM)",
+      "genre": "Acoustic Folk",
+      "bpm": 92,
+      "key": "C major",
+      "duration_sec": 90,
+      "loop_depth": 2,
+      "caption": "Instrumental intimate modern acoustic folk track at 92 BPM in C major, close-miked steel-string acoustic guitar fingerpicking with crisp string detail and woody resonance, gentle upright bass, warm subtle solo cello countermelody entering mid-track, soft brushed percussion, natural wooden room ambience, strictly instrumental, no vocals.",
+      "lyrics": "[Instrumental]\n\n[Intro]\n\n[Theme A]\n\n[Theme B]\n\n[Bridge]\n\n[Theme A]\n\n[Outro]"
+    },
+    {
+      "id": "cyberpunk_darksynth_drive",
+      "name": "Night-Drive Darksynth / Synthwave (108 BPM)",
+      "genre": "Synthwave / Darksynth",
+      "bpm": 108,
+      "key": "C minor",
+      "duration_sec": 90,
+      "loop_depth": 2,
+      "caption": "Instrumental retro-futuristic synthwave night-drive track at 108 BPM in C minor, driving 16th-note analog Moog bass arpeggio, huge punchy LinnDrum kick and gated reverb snare, soaring distorted analog saw lead melody, shimmering wide Prophet pads, cinematic neon 1980s mix, purely instrumental, no vocals.",
+      "lyrics": "[Instrumental]\n\n[Intro]\n\n[Verse]\n\n[Chorus]\n\n[Lead Solo]\n\n[Chorus]\n\n[Outro]"
+    }
+  ]
+}

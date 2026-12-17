@@ -1,6 +1,52 @@
 <p align="center"><img src="docs/images/flash-logo.jpg" alt="ACE Music v1 Flash" width="160"></p>
-<h1 align="center">ACE Music V1 Flash</h1>
-<h3 align="center">Loop Is All You Need for SOTA Music Generation</h3>
+<h1 align="center">ACE Music V1 Flash — Intel Arc B580 (XPU) Tuned Edition</h1>
+<h3 align="center">Up to 5.57× Faster Than Vulkan (2.76× Real-Time) on a $249 Intel Arc B580 12 GB + Instrumental Production Guide</h3>
+
+> **Community Intel Arc B580 (`Xe2-HPG`) Optimization Fork** built on top of upstream **[ACE-Music/ACE-Music-V1-Flash `v0.2.0`](https://github.com/ACE-Music/ACE-Music-V1-Flash)** (Apache-2.0). All upstream model credits, architecture, and weights belong to the ACE Music team.
+
+---
+
+## Intel Arc B580 Benchmarks (Windows 11, 12 GB GDDR6)
+
+Out of the box on Windows, stock Vulkan (`--backend cpp`) hits a **36–38 s per-window audio decoder stall** (`0.50×` real-time). This fork adds native **PyTorch XPU kernels** (`xpu_kernels.py`), **INT4/INT8 NanoVLLM quantization on XPU**, **split-KV/split-vocab attention**, **64-frame chunked XPU decoding**, **batched CFG**, **8-bit parked text encoders**, and **Windows WDDM VRAM cliff guardrails**:
+
+| Mode (Intel Arc B580 12 GB) | Song Length | Gen Time | Speed vs. Real-Time | vs. Vulkan | Peak VRAM |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Stock Vulkan (`--backend cpp`) | 30 s | `50.33 s` | `0.60×` | `1.00×` | `10.76 GiB` |
+| Stock Vulkan (`--backend cpp`) | 90 s | `181.04 s` | `0.50×` | `1.00×` | `10.76 GiB` |
+| **B580 XPU INT4 Resident (`-Mode xpu`)** | **30 s** | **`12.94 s`** | **`2.32×`** | **`3.89× faster`** | **`10.11 GiB`** |
+| **B580 XPU INT4 Resident (`-Mode xpu`)** | **90 s** | **`32.48 s`** | **`2.76×`** | **`5.57× faster`** | **`10.19 GiB`** |
+| **B580 XPU INT4 Resident (`-Mode xpu`)** | **6 m 30 s (`390 s`)** | **`158.57 s`** | **`2.46×`** | **Flat VRAM** | **`10.08 GiB`** |
+| B580 XPU Low-VRAM (`-Mode xpu-lowvram`) | 90 s | `40.19 s` | `2.22×` | `4.50× faster` | **`6.14 GiB`** |
+| B580 XPU Staged (`-Mode xpu-staged`) | 90 s | `67.07 s` | `1.34×` | `2.70× faster` | `7.39 GiB` |
+
+### Quick Start on Windows 11 + Intel Arc B580
+
+```powershell
+# 1. Clone this B580-tuned repository
+git clone https://github.com/Lettrcrafter/ACE-Music-V1-Flash-B580.git
+cd ACE-Music-V1-Flash-B580
+
+# 2. Install ACE Music CLI / Windows app (downloads models on first run)
+irm https://github.com/ACE-Music/ACE-Music-V1-Flash/releases/latest/download/install.ps1 | iex
+
+# 3. Set up isolated PyTorch XPU environment (.venv-xpu) & verify Intel Arc B580
+.\Setup-ACE-Music-B580.ps1
+
+# 4. Launch tuned B580 service + Web/Desktop UI (2.76x real-time, INT4)
+.\Launch-ACE-Music-B580.ps1 -Mode xpu -Bits 4 -LoopDepth 2
+# (Or double-click Launch-ACE-Music-B580.bat — stop anytime with Stop-ACE-Music.bat)
+```
+
+### B580 & Instrumental Production Guides
+- ⚡ **[Intel Arc B580 Tuning & Engineering Guide](docs/B580_TUNING_GUIDE.md)** — Full benchmarks, all 7 launch modes (`xpu`, `xpu-lowvram`, `xpu-int8`, `xpu-staged`, `hybrid`, `vulkan`), every `ACEMUSIC_*` flag explained, and Windows WDDM VRAM troubleshooting.
+- 🎹 **[Studio Instrumental Music Production Guide](docs/INSTRUMENTAL_PRODUCTION_GUIDE.md)** — How to guarantee zero phantom vocals (`[Instrumental]` + section tags), the 7-part prompt formula, ABC score chord locking, `LoopDepth` tuning, and DAW mastering workflow.
+- 🎛️ **[Curated Instrumental Starter Presets (JSON)](presets/instrumental_starter_presets.json)** — 8 copy-pasteable multi-genre instrumental recipes (Synth-Pop, Cinematic Score, Melodic Metal, Lo-Fi Rhodes, Liquid DnB, Tokyo City Pop, Acoustic Folk, Darksynth).
+
+---
+
+## Upstream ACE Music V1 Flash Overview
+
 <p align="center">
     <a href="https://acemusic.ai"><img src="https://img.shields.io/badge/ACE%20Music-acemusic.ai-111111" alt="ACE Music"></a>
     <a href="https://huggingface.co/ACE-Music/ACE-Music-V1-Flash"><img src="https://img.shields.io/badge/Hugging%20Face-model-FFD21E?logo=huggingface&logoColor=black" alt="Hugging Face"></a>
