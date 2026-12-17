@@ -1,0 +1,115 @@
+{
+  "name": "ACE Music v0.3.1 B580 — Flash vs. King Balance & Business Use-Case Presets",
+  "description": "Exact prompts, structure tags, BPM, keys, and seeds used in the 5-genre Flash vs. King Balance video benchmark and 4 audio-only business content creation examples (all verified in no-abc mode on Intel Arc B580).",
+  "recommended_settings": {
+    "mode": "xpu",
+    "bits": 4,
+    "loop_depth": 2,
+    "abc": false,
+    "sampler": "midpoint",
+    "steps": 16
+  },
+  "comparison_presets": [
+    {
+      "id": "01_melodic_death_metal",
+      "name": "Gothenburg Melodic Death Metal (168 BPM)",
+      "genre": "Melodic Death Metal",
+      "bpm": 168,
+      "keyscale": "D minor",
+      "duration_sec": 75,
+      "seed": 4101,
+      "caption": "Instrumental Gothenburg-style melodic death metal track at 168 BPM in D minor with wide dynamic range and punchy modern Scandinavian studio mix. Opens briefly with a melancholic clean electric and steel-string acoustic arpeggio, then erupts into razor-tight dual-tracked high-gain rhythm guitars panned hard left and right with percussive palm-muted gallops, articulate picked bass, and crisp uncompressed studio metal drums with rapid double-kick bursts and snappy natural snare crack. Soaring twin harmonized lead guitars carry an emotional minor-key chorus theme with clear stereo separation and high headroom, strictly instrumental, no vocals, no growls, no screaming.",
+      "lyrics": "[Instrumental]\n\n[Intro - Clean Arpeggio]\n\n[Main Riff]\n\n[Chorus - Twin Harmonized Leads]\n\n[Guitar Solo]\n\n[Final Chorus]\n\n[Outro]"
+    },
+    {
+      "id": "02_prog_metal_djent",
+      "name": "Modern Progressive Metal / Djent (126 BPM)",
+      "genre": "Progressive Metal",
+      "bpm": 126,
+      "keyscale": "F# minor",
+      "duration_sec": 75,
+      "seed": 4202,
+      "caption": "Instrumental modern progressive metal and melodic djent track at 126 BPM in F# minor with huge dynamic contrast and surgical studio clarity. Begins spacious and delicate with shimmering ambient clean electric guitar seventh chords, stereo tape delay, and soft ghost-note snare grooves, then slams into tight syncopated low-tuned 7-string palm-muted polyrhythmic riffs locked with clanky percussive modern metal bass and punchy acoustic drums. Transitions into soaring lyrical legato lead guitar melodies backed by lush subtle analog synth pads, wide 3D stereo soundstage, crisp transient punch, strictly instrumental, no vocals, no singing, no screaming.",
+      "lyrics": "[Instrumental]\n\n[Intro - Ambient Clean Guitar]\n\n[Polyrhythmic Drop]\n\n[Melodic Groove]\n\n[Lead Guitar Solo]\n\n[Heavy Syncopated Climax]\n\n[Outro]"
+    },
+    {
+      "id": "03_cinematic_orchestral",
+      "name": "Cinematic Hybrid Orchestral Score (110 BPM)",
+      "genre": "Cinematic Orchestral",
+      "bpm": 110,
+      "keyscale": "D minor",
+      "duration_sec": 75,
+      "seed": 4303,
+      "caption": "Instrumental widescreen cinematic hybrid orchestral score at 110 BPM in D minor with dramatic quiet-to-loud dynamic arc. Opens with an intimate close-miked felt piano ostinato and warm solo cello resonance in a wide concert hall, gradually swelling into sweeping legato string ensembles, deep thunderous taiko percussion, noble low brass swells, and a subtle modular analog sub-pulse. Grand spacious reverb, uncompressed orchestral headroom, emotional triumphant climax, purely instrumental, no choir, no vocals, no singing.",
+      "lyrics": "[Instrumental]\n\n[Intro - Intimate Felt Piano]\n\n[String Build]\n\n[Main Orchestral Theme]\n\n[Triumphant Climax]\n\n[Outro]"
+    },
+    {
+      "id": "04_cyberpunk_synthwave",
+      "name": "Cyberpunk Darksynth / Synthwave (112 BPM)",
+      "genre": "Cyberpunk Synthwave",
+      "bpm": 112,
+      "keyscale": "C minor",
+      "duration_sec": 75,
+      "seed": 4404,
+      "caption": "Instrumental retro-futuristic cyberpunk darksynth and synthwave track at 112 BPM in C minor with punchy analog transients and wide stereo imaging. Opens with atmospheric neon Prophet synth pads and filtered analog pulse, then drops into a driving 16th-note Moog bass arpeggio, huge punchy LinnDrum kick and crisp gated reverb snare, soaring expressive distorted analog saw lead melody, and shimmering stereo synth hooks. Clean high-headroom 1980s studio warmth with modern low-end definition, strictly instrumental, no vocals, no singing.",
+      "lyrics": "[Instrumental]\n\n[Intro - Neon Pads]\n\n[Driving Verse]\n\n[Main Synth Hook]\n\n[Analog Lead Solo]\n\n[Final Drop]\n\n[Outro]"
+    },
+    {
+      "id": "05_lofi_neosoul_rhodes",
+      "name": "Late-Night Lo-Fi Neo-Soul / Rhodes (86 BPM)",
+      "genre": "Lo-Fi Neo-Soul",
+      "bpm": 86,
+      "keyscale": "Eb major",
+      "duration_sec": 75,
+      "seed": 4505,
+      "caption": "Instrumental warm late-night lo-fi neo-soul groove at 86 BPM in Eb major with lush stereo warmth and natural acoustic breathing room. Features expressive Rhodes Mark I electric piano jazz seventh chords with gentle stereo tremolo, swung dusty boom-bap brushed snare and mellow deep kick pocket, smooth round upright bass, subtle clean muted neo-soul electric guitar fills, warm analog tape saturation, and intimate studio room tone. Wide organic dynamics, zero mud, purely instrumental, no vocals, no singing, no spoken words.",
+      "lyrics": "[Instrumental]\n\n[Intro - Warm Rhodes]\n\n[Groove A]\n\n[Electric Piano Solo]\n\n[Groove B]\n\n[Outro]"
+    }
+  ],
+  "business_use_case_presets": [
+    {
+      "id": "01_podcast_intro_bumper",
+      "name": "Podcast Intro & Show Bumper (114 BPM)",
+      "use_case": "Podcast Intro / Segment Transition",
+      "bpm": 114,
+      "keyscale": "A minor",
+      "duration_sec": 45,
+      "seed": 5101,
+      "caption": "Instrumental upbeat modern podcast intro and creator show bumper music at 114 BPM in A minor, crisp tight studio drums with snappy clap-snare backbeat, bouncy warm bass guitar groove, bright muted clean funk electric guitar riff, polished warm analog synth chords, energetic confident broadcast-ready studio mix that builds cleanly and resolves smoothly on the final bar, strictly instrumental, no vocals, no talking, no singing.",
+      "lyrics": "[Instrumental]\n\n[Intro Hook]\n\n[Main Groove]\n\n[Lift]\n\n[Clean Button Outro]"
+    },
+    {
+      "id": "02_talkover_voiceover_bed",
+      "name": "Talk-Over / Voiceover Background Bed (88 BPM)",
+      "use_case": "Podcast & YouTube Spoken Commentary Bed",
+      "bpm": 88,
+      "keyscale": "C major",
+      "duration_sec": 60,
+      "seed": 5202,
+      "caption": "Instrumental minimalist calm background talk-over music bed for spoken voiceover and podcast commentary at 88 BPM in C major. Gentle warm Rhodes electric piano sustained chords, soft understated brushed hi-hat and subdued round kick pulse, subtle deep smooth sub-bass, no busy lead melodies, open uncluttered midrange specifically leaving space for human speech, consistent relaxed broadcast loudness, warm clean studio polish, strictly instrumental, no vocals, no singing, no spoken words.",
+      "lyrics": "[Instrumental]\n\n[Intro]\n\n[Steady Bed A]\n\n[Subtle Variation]\n\n[Steady Bed B]\n\n[Soft Fade Outro]"
+    },
+    {
+      "id": "03_product_launch_commercial_broll",
+      "name": "Product Launch & B-Roll Commercial Cut (122 BPM)",
+      "use_case": "SaaS / Tech Commercial & Social Demo Reels",
+      "bpm": 122,
+      "keyscale": "G major",
+      "duration_sec": 45,
+      "seed": 5303,
+      "caption": "Instrumental sleek modern tech commercial and product launch soundtrack at 122 BPM in G major, crisp plucked analog synth arpeggios, punchy four-on-the-floor electronic-acoustic hybrid kick and tight claps, warm driving bassline, uplifting clean electric guitar harmonics, smooth dynamic build into a bright inspiring main groove with crisp edit-friendly rhythmic accents, clean wide commercial studio master, strictly instrumental, no vocals, no singing.",
+      "lyrics": "[Instrumental]\n\n[Intro Pulse]\n\n[Build]\n\n[Main Commercial Drop]\n\n[Final Hit Outro]"
+    },
+    {
+      "id": "04_youtube_documentary_underscore",
+      "name": "YouTube Documentary & Deep-Dive Underscore (94 BPM)",
+      "use_case": "Long-Form Video Essays & Documentary Narration",
+      "bpm": 94,
+      "keyscale": "E minor",
+      "duration_sec": 60,
+      "seed": 5404,
+      "caption": "Instrumental thoughtful modern documentary and YouTube video essay underscore at 94 BPM in E minor, intimate soft felt piano repeating arpeggiated motif, subtle muted modular analog pulse, warm legato solo cello and soft low string harmonics entering gently midway, sparse soft muffled percussion pulse, refined cinematic atmosphere that stays supportive underneath narration without overpowering speech, wide clean headroom, strictly instrumental, no vocals, no choir, no singing.",
+      "lyrics": "[Instrumental]\n\n[Intro - Piano Pulse]\n\n[Theme A]\n\n[Cello Swell]\n\n[Reflective Resolve]\n\n[Outro]"
+    }
+  ]
+}
